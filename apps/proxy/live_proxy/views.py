@@ -519,20 +519,36 @@ def _handle_relay_stream(channel, channel_id, client_id, user, client_ip, client
     """Open a private upstream for this viewer and pass it through.
 
     Returns None when the stream is HLS, so the caller uses the regular proxy.
+    An open that takes longer than RELAY_START_WAIT_SECONDS goes on behind the
+    response, which sends TS null packets until the data comes.
     """
     from apps.m3u.utils import get_allowed_m3u_profiles
 
     allowed_m3u_profiles = get_allowed_m3u_profiles(user) if user else None
     redis_client = ProxyServer.get_instance().redis_client
-    try:
-        upstream = relay.open_relay_upstream(
-            channel, client_id, redis_client, allowed_m3u_profiles
+    pending = relay.spawn_open(
+        channel,
+        client_id,
+        redis_client,
+        allowed_m3u_profiles,
+        player_user_agent=client_user_agent,
+    )
+    pending.join(timeout=ConfigHelper.get("RELAY_START_WAIT_SECONDS", 2))
+    upstream = None
+    if pending.ready():
+        try:
+            upstream = pending.get()
+        except relay.RelayFallbackToProxy:
+            return None
+        except relay.RelayUnavailable as e:
+            logger.info(f"[{client_id}] Relay unavailable for channel {channel_id}: {e}")
+            return JsonResponse({"error": str(e)}, status=503)
+        pending = None
+    else:
+        logger.info(
+            f"[{client_id}] Relay still opening channel {channel_id}; "
+            f"keeping the player connected with null packets"
         )
-    except relay.RelayFallbackToProxy:
-        return None
-    except relay.RelayUnavailable as e:
-        logger.info(f"[{client_id}] Relay unavailable for channel {channel_id}: {e}")
-        return JsonResponse({"error": str(e)}, status=503)
 
     def reopen(prefer_stream_id):
         return relay.open_relay_upstream(
@@ -542,6 +558,7 @@ def _handle_relay_stream(channel, channel_id, client_id, user, client_ip, client
             allowed_m3u_profiles,
             prefer_stream_id=prefer_stream_id,
             reconnect=True,
+            player_user_agent=client_user_agent,
         )
 
     response = StreamingHttpResponse(
@@ -550,6 +567,7 @@ def _handle_relay_stream(channel, channel_id, client_id, user, client_ip, client
             client_id,
             channel_id,
             redis_client,
+            pending_open=pending,
             user=user,
             client_ip=client_ip,
             user_agent=client_user_agent,

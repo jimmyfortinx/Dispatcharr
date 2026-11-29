@@ -2,8 +2,9 @@
 
 Dispatcharr opens the provider connection itself, so the bytes leave through
 its network (and its VPN), then hands them to the player unchanged. There is no
-shared buffer, no pacing and no keepalive: the player sees the provider's own
-burst and does its own buffering, like in Redirect mode.
+shared buffer and no pacing: the player sees the provider's own burst and does
+its own buffering, like in Redirect mode. The request carries the player's
+User-Agent, like a Redirect player's own request would.
 
 Dispatcharr still watches the bytes on the way:
 
@@ -11,15 +12,17 @@ Dispatcharr still watches the bytes on the way:
 - bytes arrive but the MPEG-TS clock (PCR) stops for ``RELAY_CLOCK_FROZEN_SECONDS``: dead
 - media time grows slower than wall time over ``RELAY_SLOW_WINDOW_SECONDS``: logged only
 
-A dead stream closes the player's connection. The player reconnects by itself,
-and the dead stream is tried last for ``RELAY_DEAD_STREAM_TTL`` seconds, so the
-reconnect lands on the channel's next stream when there is one.
+The player's connection stays open through every upstream problem. While no
+data is ready (opening, a stall, a reconnect) the player gets MPEG-TS null
+packets every ``RELAY_KEEPALIVE_SECONDS``, so it does not time out. When the
+provider ends the connection, Dispatcharr reopens the same stream with a fresh
+link; a dead stream is marked (tried last for ``RELAY_DEAD_STREAM_TTL``) and the
+next stream is opened. A stream that keeps closing after short sessions is
+treated as dead. The player's connection only ends when the player leaves, when
+it is stopped, or after ``RELAY_GIVE_UP_SECONDS`` without any data.
 
-When the provider ends the connection itself (end of body or a reset), the
-player's connection stays open: Dispatcharr reopens the same stream with a fresh
-link, or the next one, within ``RELAY_RECONNECT_BUDGET_SECONDS``. Players often
-give up after a few ends of stream in a row, so they must not see these. A stream
-that keeps closing after short sessions is marked dead and the next one is used.
+Data is cut on TS packet boundaries (bytes unchanged) so null packets can go
+between two packets without breaking the stream.
 """
 
 import inspect
@@ -52,6 +55,9 @@ CLIENT_KEY_PREFIX = "relay:client:"
 CLIENT_KEY_TTL = 30
 HEARTBEAT_SECONDS = 2.0
 STOP_KEY_TTL = 60
+
+NULL_PACKET = bytes([TS_SYNC_BYTE, 0x1F, 0xFF, 0x10]) + b"\xff" * (TS_PACKET_SIZE - 4)
+KEEPALIVE_CHUNK = NULL_PACKET * 7
 
 DEAD_NO_DATA = "no_data"
 DEAD_CLOCK_FROZEN = "clock_frozen"
@@ -273,6 +279,50 @@ def find_first_pcr(data):
     return True, None
 
 
+class TsAligner:
+    """Hand out whole TS packets only, so null packets can be put between them.
+
+    Bytes are not changed; a partial packet waits for the rest. Bytes before
+    the first sync of a connection are dropped. A stream that does not look
+    like TS is passed through as is, and then no null packet is ever added.
+    """
+
+    PROBE_BYTES = 64 * 1024
+
+    def __init__(self):
+        self.is_ts = None
+        self._rest = b""
+
+    @property
+    def keepalive_allowed(self):
+        return self.is_ts is not False
+
+    def new_upstream(self):
+        self._rest = b""
+        if self.is_ts:
+            self.is_ts = None
+
+    def feed(self, data):
+        if self.is_ts is False:
+            return data
+        buf = self._rest + data if self._rest else data
+        if self.is_ts is None or buf[:1] != bytes([TS_SYNC_BYTE]):
+            start = find_ts_alignment(buf)
+            if start < 0:
+                if len(buf) >= self.PROBE_BYTES:
+                    # Not TS (or sync lost for good): plain pass-through from now on.
+                    self.is_ts = False
+                    self._rest = b""
+                    return buf
+                self._rest = buf
+                return b""
+            self.is_ts = True
+            buf = buf[start:]
+        cut = len(buf) - len(buf) % TS_PACKET_SIZE
+        self._rest = buf[cut:]
+        return buf[:cut]
+
+
 class RelayHealthMonitor:
     """Watch a pass-through TS stream. Never changes the bytes.
 
@@ -458,7 +508,7 @@ def ordered_candidates(channel, redis_client, allowed_m3u_profiles=None,
     return alive + dead
 
 
-def _resolve_url(stream, profile):
+def _resolve_url(stream, profile, player_user_agent=None):
     """(url, headers) for one stream through one M3U profile."""
     from .url_utils import (
         _resolve_live_stream_context,
@@ -477,6 +527,8 @@ def _resolve_url(stream, profile):
 
     headers = dict(context.get("input_headers") or {})
     user_agent = context.get("user_agent") or account.get_user_agent_string()
+    if player_user_agent and ConfigHelper.get("RELAY_FORWARD_PLAYER_USER_AGENT", True):
+        user_agent = player_user_agent
     if user_agent:
         headers["User-Agent"] = user_agent
     return url, headers
@@ -518,7 +570,7 @@ def mark_dead(redis_client, stream_id, reason, client_id):
 
 def open_relay_upstream(channel, client_id, redis_client, allowed_m3u_profiles=None,
                         now: Callable[[], float] = time.monotonic,
-                        prefer_stream_id=None, reconnect=False):
+                        prefer_stream_id=None, reconnect=False, player_user_agent=None):
     """Reserve a provider slot and open the first stream that answers 200.
 
     Raises RelayUnavailable when nothing opens, RelayFallbackToProxy when the
@@ -554,7 +606,7 @@ def open_relay_upstream(channel, client_id, redis_client, allowed_m3u_profiles=N
 
         session = None
         try:
-            url, headers = _resolve_url(stream, profile)
+            url, headers = _resolve_url(stream, profile, player_user_agent)
             session, response = _open_upstream(url, headers)
             if response.status_code != 200:
                 status = response.status_code
@@ -619,8 +671,8 @@ def _register(redis_client, client_id, channel_id, upstream, user, client_ip, us
     key = client_key(client_id)
     mapping = {
         "channel_id": str(channel_id),
-        "stream_id": str(upstream.stream_id),
-        "m3u_profile_id": str(upstream.profile_id),
+        "stream_id": str(upstream.stream_id) if upstream else "",
+        "m3u_profile_id": str(upstream.profile_id) if upstream else "",
         "connected_at": str(time.time()),
         "ip_address": client_ip or "",
         "user_agent": user_agent or "",
@@ -651,59 +703,195 @@ def _chunks(upstream):
     )
 
 
-def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
-                    client_ip=None, user_agent=None, reopen=None,
-                    now: Callable[[], float] = time.monotonic):
-    """Yield upstream bytes unchanged until the player leaves or the stream dies.
+_END = object()
 
-    ``reopen(prefer_stream_id)`` opens a new upstream after the provider ended
-    the connection; without it, that end also ends the player's connection.
+
+def _next_chunk(chunks):
+    # StopIteration cannot cross a generator boundary (PEP 479): use a marker.
+    try:
+        return next(chunks)
+    except StopIteration:
+        return _END
+
+
+def _monkey_patched():
+    try:
+        from gevent import monkey
+
+        return monkey.is_module_patched("threading")
+    except Exception:
+        return False
+
+
+def _run_with_own_db(fn, *args, **kwargs):
+    """Run fn on a spawned greenlet and close the database connection it opened."""
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        if _monkey_patched():
+            # Patched: each greenlet has its own connection and nobody else closes it.
+            from django.db import connections
+
+            connections.close_all()
+
+
+def spawn_open(*args, **kwargs):
+    """Start ``open_relay_upstream`` on its own greenlet."""
+    import gevent
+
+    return gevent.spawn(_run_with_own_db, open_relay_upstream, *args, **kwargs)
+
+
+class _GiveUp(Exception):
+    pass
+
+
+class _Stopped(Exception):
+    pass
+
+
+def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
+                    client_ip=None, user_agent=None, reopen=None, pending_open=None,
+                    now: Callable[[], float] = time.monotonic):
+    """Yield upstream bytes until the player leaves, is stopped, or nothing comes.
+
+    ``pending_open`` is a greenlet still opening the first upstream (then
+    ``upstream`` is None). ``reopen(prefer_stream_id)`` opens a new upstream after
+    the provider ended the connection or the stream died; without it, either one
+    ends the player's connection.
     """
+    import gevent
+
     monitor = RelayHealthMonitor(
         clock_frozen_seconds=ConfigHelper.get("RELAY_CLOCK_FROZEN_SECONDS", 15),
         slow_window_seconds=ConfigHelper.get("RELAY_SLOW_WINDOW_SECONDS", 30),
         slow_ratio=ConfigHelper.get("RELAY_SLOW_RATIO", 0.9),
         now=now,
     )
+    aligner = TsAligner()
+    keepalive_every = ConfigHelper.get("RELAY_KEEPALIVE_SECONDS", 1)
+    give_up_seconds = ConfigHelper.get("RELAY_GIVE_UP_SECONDS", 60)
+    retry_delay = ConfigHelper.get("RELAY_RETRY_DELAY_SECONDS", 2)
     short_session_seconds = ConfigHelper.get("RELAY_SHORT_SESSION_SECONDS", 10)
     max_short_sessions = ConfigHelper.get("RELAY_MAX_SHORT_SESSIONS", 3)
+    dead_ttl = ConfigHelper.get("RELAY_DEAD_STREAM_TTL", 120)
+
     started = now()
+    state = {"last_data": started, "last_heartbeat": started, "keepalives": 0}
     end_reason = "client_closed"
-    dead_reason = None
     reconnects = 0
     short_sessions = 0
+    pending = pending_open
+    pending_opens = pending_open is not None
+
+    def heartbeat():
+        t = now()
+        if t - state["last_heartbeat"] < HEARTBEAT_SECONDS:
+            return
+        state["last_heartbeat"] = t
+        try:
+            if redis_client.exists(stop_key(client_id)):
+                redis_client.delete(stop_key(client_id))
+                raise _Stopped()
+            pipe = redis_client.pipeline()
+            pipe.hset(client_key(client_id), mapping={"bytes": str(monitor.bytes)})
+            pipe.expire(client_key(client_id), CLIENT_KEY_TTL)
+            pipe.execute()
+        except _Stopped:
+            raise
+        except Exception as e:
+            logger.debug(f"[{client_id}] Relay heartbeat failed: {e}")
+
+    def wait_for(greenlet):
+        """Wait for a greenlet; null packets keep the player connected meanwhile."""
+        while True:
+            greenlet.join(timeout=keepalive_every)
+            if greenlet.ready():
+                return greenlet.get()
+            if now() - state["last_data"] >= give_up_seconds:
+                raise _GiveUp()
+            if aligner.keepalive_allowed:
+                state["keepalives"] += 1
+                yield KEEPALIVE_CHUNK
+            heartbeat()
+
     try:
         _register(redis_client, client_id, channel_id, upstream, user, client_ip, user_agent)
-        last_heartbeat = now()
+        if upstream is None:
+            try:
+                upstream = yield from wait_for(pending)
+            except (RelayFallbackToProxy, RelayUnavailable) as e:
+                end_reason = f"open failed ({type(e).__name__}: {e})"
+                pending = None
+                return
+            pending = None
+            pending_opens = False
+            _update_registration(redis_client, client_id, upstream)
+
         session_started = now()
         chunks = _chunks(upstream)
         while True:
             t0 = now()
             upstream_end = None
+            dead_reason = None
+            pending = gevent.spawn(_next_chunk, chunks)
             try:
-                chunk = next(chunks)
-            except StopIteration:
-                upstream_end = "upstream_closed"
+                chunk = yield from wait_for(pending)
             except requests.exceptions.RequestException as e:
                 if is_read_timeout(e):
                     # The read timeout is RELAY_NO_DATA_SECONDS.
                     dead_reason = DEAD_NO_DATA
-                    end_reason = DEAD_NO_DATA
-                    break
-                upstream_end = f"upstream_error ({type(e).__name__})"
+                else:
+                    upstream_end = f"upstream_error ({type(e).__name__})"
+                chunk = None
+            pending = None
+            if chunk is _END:
+                upstream_end = "upstream_closed"
+            elif chunk:
+                t1 = now()
+                dead_reason = monitor.feed(chunk, upstream_wait=t1 - t0)
+                if monitor.slow_event:
+                    event, monitor.slow_event = monitor.slow_event, None
+                    logger.warning(
+                        f"[{client_id}] Relay stream {upstream.stream_id} slower than real "
+                        f"time: {event['ratio']:.2f} media s per s over "
+                        f"{event['window']:.0f}s (waiting on upstream "
+                        f"{event['upstream_wait']:.1f}s, on player {event['client_wait']:.1f}s)"
+                    )
+                if not dead_reason:
+                    state["last_data"] = t1
+                    out = aligner.feed(chunk)
+                    if out:
+                        t_yield = now()
+                        yield out
+                        # Time the server spent handing the bytes to the player.
+                        monitor.client_wait += now() - t_yield
+                    heartbeat()
+                    continue
+            elif upstream_end is None and dead_reason is None:
+                # Empty read.
+                continue
 
-            if upstream_end:
-                # The provider ended this connection: reopen, keep the player.
-                end_reason = upstream_end
-                if reopen is None:
-                    break
-                session_length = t0 - session_started
+            # This upstream is over: find the next one and keep the player.
+            previous = upstream
+            session_length = t0 - session_started
+            prefer = previous.stream_id
+            if dead_reason:
+                mark_dead(redis_client, previous.stream_id, dead_reason, client_id)
+                logger.warning(
+                    f"[{client_id}] Relay stream {previous.stream_id} looks dead "
+                    f"({dead_reason}) after {session_length:.0f}s on channel {channel_id}; "
+                    f"reconnecting, player kept (stream tried last for {dead_ttl}s)"
+                )
+                reason = dead_reason
+                prefer = None
+                short_sessions = 0
+            else:
+                reason = upstream_end
                 if session_length < short_session_seconds:
                     short_sessions += 1
                 else:
                     short_sessions = 0
-                previous = upstream
-                prefer = previous.stream_id
                 if short_sessions >= max_short_sessions:
                     logger.warning(
                         f"[{client_id}] Relay stream {previous.stream_id} closed "
@@ -713,82 +901,65 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
                     mark_dead(redis_client, previous.stream_id, "keeps_closing", client_id)
                     short_sessions = 0
                     prefer = None
-                upstream = None
-                close_upstream(previous, client_id, redis_client, forget_client=False)
+            end_reason = reason
+            upstream = None
+            close_upstream(previous, client_id, redis_client, forget_client=False)
+            if reopen is None:
+                return
+
+            while upstream is None:
+                pending = gevent.spawn(_run_with_own_db, reopen, prefer)
+                pending_opens = True
                 try:
-                    upstream = reopen(prefer)
+                    upstream = yield from wait_for(pending)
                 except (RelayUnavailable, RelayFallbackToProxy) as e:
-                    end_reason = f"{upstream_end}, reconnect failed"
                     logger.warning(
                         f"[{client_id}] Relay could not reconnect on channel {channel_id} "
-                        f"after {upstream_end}: {e}"
+                        f"after {reason}: {e}; retrying in {retry_delay}s"
                     )
-                    break
-                reconnects += 1
-                logger.info(
-                    f"[{client_id}] Relay reconnected on channel {channel_id} after "
-                    f"{upstream_end} ({session_length:.0f}s): stream {previous.stream_id} -> "
-                    f"{upstream.stream_id} (reconnect {reconnects})"
-                )
-                _update_registration(redis_client, client_id, upstream)
-                monitor.new_upstream()
-                session_started = now()
-                chunks = _chunks(upstream)
-                continue
+                    if now() - state["last_data"] >= give_up_seconds:
+                        raise _GiveUp()
+                    pending = gevent.spawn(gevent.sleep, retry_delay)
+                    pending_opens = False
+                    yield from wait_for(pending)
+                    prefer = None
+                pending = None
+                pending_opens = False
 
-            t1 = now()
-            if not chunk:
-                continue
-            dead_reason = monitor.feed(chunk, upstream_wait=t1 - t0)
-            if monitor.slow_event:
-                event, monitor.slow_event = monitor.slow_event, None
-                logger.warning(
-                    f"[{client_id}] Relay stream {upstream.stream_id} slower than real time: "
-                    f"{event['ratio']:.2f} media s per s over {event['window']:.0f}s "
-                    f"(waiting on upstream {event['upstream_wait']:.1f}s, "
-                    f"on player {event['client_wait']:.1f}s)"
-                )
-            if dead_reason:
-                end_reason = dead_reason
-                break
-
-            t_yield = now()
-            yield chunk
-            t2 = now()
-            # Time the server spent handing the bytes to the player.
-            monitor.client_wait += t2 - t_yield
-
-            if t2 - last_heartbeat >= HEARTBEAT_SECONDS:
-                last_heartbeat = t2
-                try:
-                    if redis_client.exists(stop_key(client_id)):
-                        redis_client.delete(stop_key(client_id))
-                        end_reason = "stopped"
-                        break
-                    pipe = redis_client.pipeline()
-                    pipe.hset(client_key(client_id), mapping={"bytes": str(monitor.bytes)})
-                    pipe.expire(client_key(client_id), CLIENT_KEY_TTL)
-                    pipe.execute()
-                except Exception as e:
-                    logger.debug(f"[{client_id}] Relay heartbeat failed: {e}")
+            reconnects += 1
+            logger.info(
+                f"[{client_id}] Relay reconnected on channel {channel_id} after {reason} "
+                f"({session_length:.0f}s): stream {previous.stream_id} -> "
+                f"{upstream.stream_id} (reconnect {reconnects})"
+            )
+            _update_registration(redis_client, client_id, upstream)
+            monitor.new_upstream()
+            aligner.new_upstream()
+            session_started = now()
+            chunks = _chunks(upstream)
+    except _GiveUp:
+        end_reason = f"gave up after {give_up_seconds}s without data ({end_reason})"
+    except _Stopped:
+        end_reason = "stopped"
     except GeneratorExit:
         end_reason = "client_closed"
         raise
     finally:
+        if pending is not None and not pending.ready():
+            if pending_opens:
+                # Still opening: close what it opens once it is done.
+                pending.link_value(
+                    lambda g: close_upstream(g.value, client_id, redis_client, forget_client=False)
+                )
+            else:
+                pending.kill(block=False)
         duration = now() - started
-        if dead_reason and upstream is not None:
-            mark_dead(redis_client, upstream.stream_id, dead_reason, client_id)
-            logger.warning(
-                f"[{client_id}] Relay stream {upstream.stream_id} looks dead ({end_reason}) "
-                f"after {duration:.0f}s on channel {channel_id}; closing so the player "
-                f"reconnects (stream tried last for "
-                f"{ConfigHelper.get('RELAY_DEAD_STREAM_TTL', 120)}s)"
-            )
         logger.info(
             f"[{client_id}] Relay ended on channel {channel_id}: {end_reason}, "
             f"{duration:.0f}s, {monitor.bytes / 1_000_000:.1f} MB, "
             f"media {monitor.media_seconds:.0f}s, discontinuities {monitor.discontinuities}, "
-            f"reconnects {reconnects}, waiting on upstream {monitor.upstream_wait:.1f}s, "
+            f"reconnects {reconnects}, keepalives {state['keepalives']}, "
+            f"waiting on upstream {monitor.upstream_wait:.1f}s, "
             f"on player {monitor.client_wait:.1f}s"
         )
         if upstream is not None:
@@ -826,14 +997,19 @@ class RelayStream:
     """Streaming body for the response.
 
     The server calls ``close`` when the response ends. A generator that never
-    started does not run its ``finally``, so the slot is released here instead.
+    started does not run its ``finally``, so the upstream (or the open still in
+    progress) is cleaned up here instead.
     """
 
-    def __init__(self, upstream, client_id, channel_id, redis_client, **kwargs):
+    def __init__(self, upstream, client_id, channel_id, redis_client, pending_open=None,
+                 **kwargs):
         self._upstream = upstream
+        self._pending_open = pending_open
         self._client_id = client_id
         self._redis = redis_client
-        self._gen = relay_generator(upstream, client_id, channel_id, redis_client, **kwargs)
+        self._gen = relay_generator(
+            upstream, client_id, channel_id, redis_client, pending_open=pending_open, **kwargs
+        )
 
     def __iter__(self):
         return self._gen
@@ -841,12 +1017,24 @@ class RelayStream:
     def close(self):
         never_started = inspect.getgeneratorstate(self._gen) == inspect.GEN_CREATED
         self._gen.close()
-        if never_started:
-            logger.info(f"[{self._client_id}] Relay closed before the first byte")
-            close_upstream(self._upstream, self._client_id, self._redis)
+        if not never_started:
+            return
+        logger.info(f"[{self._client_id}] Relay closed before the first byte")
+        client_id, redis_client = self._client_id, self._redis
+        if self._upstream is not None:
+            close_upstream(self._upstream, client_id, redis_client)
+        elif self._pending_open is not None:
+            if not self._pending_open.ready():
+                self._pending_open.link_value(
+                    lambda g: close_upstream(g.value, client_id, redis_client)
+                )
+            elif self._pending_open.successful():
+                close_upstream(self._pending_open.value, client_id, redis_client)
 
 
 def relay_content_type(upstream):
+    if upstream is None:
+        return "video/mp2t"
     content_type = upstream.content_type
     if content_type.startswith("video/"):
         return content_type.split(";")[0].strip()

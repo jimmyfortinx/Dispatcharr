@@ -2,7 +2,7 @@
 
 import fnmatch
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import requests
 from django.test import RequestFactory, SimpleTestCase
@@ -105,6 +105,42 @@ def ts_packet(pcr=None, pid=0x100):
 def chunk(pcr=None, packets=10):
     first = ts_packet(pcr)
     return first + ts_packet() * (packets - 1)
+
+
+def fast_config(**overrides):
+    """Override some ConfigHelper values (relay and views read the same class)."""
+    real = relay.ConfigHelper.get
+    return patch.object(
+        relay.ConfigHelper, "get",
+        side_effect=lambda name, default=None: overrides.get(name, real(name, default)),
+    )
+
+
+class TsAlignerTests(SimpleTestCase):
+    def test_hands_out_whole_packets_only(self):
+        aligner = relay.TsAligner()
+        data = chunk(0, packets=5)
+        out = aligner.feed(data[:500]) + aligner.feed(data[500:])
+        self.assertEqual(out, data)
+        self.assertEqual(len(aligner.feed(data[:500])) % 188, 0)
+
+    def test_drops_bytes_before_the_first_sync(self):
+        aligner = relay.TsAligner()
+        data = chunk(0, packets=5)
+        self.assertEqual(aligner.feed(b"junk" + data), data)
+
+    def test_new_upstream_drops_partial_packet(self):
+        aligner = relay.TsAligner()
+        data = chunk(0, packets=5)
+        aligner.feed(data[:400])
+        aligner.new_upstream()
+        self.assertEqual(aligner.feed(data), data)
+
+    def test_non_ts_passes_through_without_keepalives(self):
+        aligner = relay.TsAligner()
+        blob = b"\x00" * relay.TsAligner.PROBE_BYTES
+        self.assertEqual(aligner.feed(blob), blob)
+        self.assertFalse(aligner.keepalive_allowed)
 
 
 class PcrParsingTests(SimpleTestCase):
@@ -256,6 +292,36 @@ class SelectionTests(SimpleTestCase):
         self.assertEqual(upstream.stream_id, 2)
         mock_release.assert_called_once_with(11, self.redis)
 
+    @patch.object(relay, "release_profile_slot")
+    @patch.object(relay, "reserve_profile_slot", return_value=(True, 1, None))
+    @patch.object(relay, "_resolve_url", return_value=("http://provider/live/1.ts", {}))
+    @patch.object(relay, "_open_upstream")
+    def test_player_user_agent_reaches_url_resolution(self, mock_open, mock_resolve, *_):
+        mock_open.return_value = (MagicMock(), ok_response())
+        open_relay_upstream(self.channel, "c1", self.redis, player_user_agent="PlayerUA")
+        mock_resolve.assert_called_once_with(self.s1, self.p1, "PlayerUA")
+
+    def _resolve_headers(self, player_user_agent, **config):
+        context = {"url": "http://p/1.ts", "user_agent": "AccountUA", "input_headers": {}}
+        with patch(
+            "apps.proxy.live_proxy.url_utils._resolve_live_stream_context", return_value=context
+        ), patch(
+            "apps.proxy.live_proxy.url_utils._resolve_live_stream_url", return_value="http://p/1.ts"
+        ), fast_config(**config):
+            profile = SimpleNamespace(
+                id=11, m3u_account=MagicMock(account_type="XC"),
+                search_pattern="", replace_pattern="",
+            )
+            return relay._resolve_url(self.s1, profile, player_user_agent)[1]
+
+    def test_player_user_agent_replaces_account_user_agent(self):
+        self.assertEqual(self._resolve_headers("PlayerUA")["User-Agent"], "PlayerUA")
+        self.assertEqual(self._resolve_headers(None)["User-Agent"], "AccountUA")
+        self.assertEqual(
+            self._resolve_headers("PlayerUA", RELAY_FORWARD_PLAYER_USER_AGENT=False)["User-Agent"],
+            "AccountUA",
+        )
+
     def test_allowed_profiles_restrict_candidates(self):
         allowed = {2: [self.p2]}
         order = [s.id for s, _ in ordered_candidates(self.channel, self.redis, allowed)]
@@ -318,6 +384,104 @@ class GeneratorTests(SimpleTestCase):
             response=response, session=MagicMock(), content_type="video/mp2t",
         )
 
+    def _reopen(self, *items):
+        """reopen() stand-in: upstreams in order; an exception also jumps past give-up."""
+        queue = list(items)
+
+        def reopen(prefer):
+            reopen.calls.append(prefer)
+            item = queue.pop(0) if queue else RelayUnavailable("nothing left")
+            if isinstance(item, Exception):
+                self.clock.t += 61
+                raise item
+            return item
+
+        reopen.calls = []
+        return reopen
+
+    def _slow_upstream(self, delay, data):
+        import gevent
+
+        response = MagicMock()
+
+        def iter_content(chunk_size):
+            gevent.sleep(delay)
+            yield data
+
+        response.iter_content.side_effect = iter_content
+        return relay.RelayUpstream(
+            stream_id=7, profile_id=70, url="http://provider/x.ts",
+            response=response, session=MagicMock(), content_type="video/mp2t",
+        )
+
+    @patch.object(relay, "release_profile_slot")
+    def test_null_packets_keep_player_while_upstream_is_slow(self, _release):
+        upstream = self._slow_upstream(0.3, chunk(0))
+        with fast_config(RELAY_KEEPALIVE_SECONDS=0.05):
+            out = list(relay_generator(upstream, "c1", "chan", self.redis, now=self.clock))
+        self.assertIn(relay.KEEPALIVE_CHUNK, out)
+        self.assertEqual(out[-1], chunk(0))
+        self.assertEqual(len(b"".join(out)) % 188, 0)
+
+    @patch.object(relay, "release_profile_slot")
+    def test_open_in_progress_sends_null_packets_then_data(self, _release):
+        import gevent
+
+        upstream = self._upstream([chunk(0)])
+        pending = gevent.spawn(lambda: (gevent.sleep(0.3), upstream)[1])
+        with fast_config(RELAY_KEEPALIVE_SECONDS=0.05):
+            out = list(relay_generator(
+                None, "c1", "chan", self.redis, pending_open=pending, now=self.clock
+            ))
+        self.assertEqual(out[0], relay.KEEPALIVE_CHUNK)
+        self.assertEqual(out[-1], chunk(0))
+        self.assertFalse(self.redis.exists(relay.client_key("c1")))
+
+    @patch.object(relay, "release_profile_slot")
+    def test_failed_open_in_progress_ends_player_connection(self, mock_release):
+        import gevent
+
+        def fail():
+            raise RelayUnavailable("nothing opens")
+
+        out = list(relay_generator(
+            None, "c1", "chan", self.redis, pending_open=gevent.spawn(fail), now=self.clock
+        ))
+        self.assertEqual(out, [])
+        mock_release.assert_not_called()
+        self.assertFalse(self.redis.exists(relay.client_key("c1")))
+
+    @patch.object(relay, "release_profile_slot")
+    def test_close_before_start_closes_what_the_open_returns(self, mock_release):
+        import gevent
+
+        upstream = self._upstream([chunk(0)])
+        pending = gevent.spawn(lambda: (gevent.sleep(0.1), upstream)[1])
+        body = relay.RelayStream(None, "c1", "chan", self.redis, pending_open=pending)
+        iter(body)
+        body.close()
+        mock_release.assert_not_called()
+        pending.join()
+        gevent.sleep(0)
+        mock_release.assert_called_once_with(70, self.redis)
+
+    @patch.object(relay, "release_profile_slot")
+    def test_dead_stream_reconnects_and_keeps_player(self, _release):
+        from urllib3.exceptions import ReadTimeoutError
+
+        timeout = requests.exceptions.ConnectionError(ReadTimeoutError(None, None, "timed out"))
+        reopened = self._upstream([chunk(50 * PCR_HZ)], stream_id=8, profile_id=80)
+        reopen = self._reopen(reopened)
+
+        out = list(relay_generator(
+            self._upstream([chunk(0), timeout]), "c1", "chan", self.redis,
+            reopen=reopen, now=self.clock,
+        ))
+
+        self.assertEqual(out, [chunk(0), chunk(50 * PCR_HZ)])
+        self.assertEqual(reopen.calls[0], None)
+        self.assertEqual(self.redis.get(relay.dead_stream_key(7)), relay.DEAD_NO_DATA)
+
     @patch.object(relay, "release_profile_slot")
     def test_provider_close_reconnects_without_ending_player(self, mock_release):
         first = [chunk(i * PCR_HZ) for i in range(3)]
@@ -345,7 +509,7 @@ class GeneratorTests(SimpleTestCase):
     def test_connection_reset_reconnects(self, mock_release):
         reset = requests.exceptions.ChunkedEncodingError("connection reset")
         reopened = self._upstream([chunk(5 * PCR_HZ)], stream_id=7, profile_id=70)
-        reopen = MagicMock(side_effect=[reopened, RelayUnavailable("done")])
+        reopen = self._reopen(reopened)
 
         out = list(relay_generator(
             self._upstream([chunk(0), reset]), "c1", "chan", self.redis,
@@ -353,12 +517,12 @@ class GeneratorTests(SimpleTestCase):
         ))
 
         self.assertEqual(len(out), 2)
-        self.assertEqual(reopen.call_args_list[0].args, (7,))
+        self.assertEqual(reopen.calls[0], 7)
         self.assertFalse(self.redis.exists(relay.dead_stream_key(7)))
 
     @patch.object(relay, "release_profile_slot")
-    def test_failed_reconnect_ends_player_connection(self, mock_release):
-        reopen = MagicMock(side_effect=RelayUnavailable("nothing opens"))
+    def test_reconnect_gives_up_after_the_give_up_time(self, mock_release):
+        reopen = self._reopen(RelayUnavailable("nothing opens"))
 
         out = list(relay_generator(
             self._upstream([chunk(0)]), "c1", "chan", self.redis,
@@ -373,15 +537,13 @@ class GeneratorTests(SimpleTestCase):
     def test_stream_that_keeps_closing_moves_to_next(self, _release):
         sessions = [self._upstream([chunk(0)]) for _ in range(3)]
         last = self._upstream([chunk(0)], stream_id=8, profile_id=80)
-        reopen = MagicMock(side_effect=sessions[1:] + [last, RelayUnavailable("done")])
+        reopen = self._reopen(*sessions[1:], last)
 
         list(relay_generator(
             sessions[0], "c1", "chan", self.redis, reopen=reopen, now=self.clock
         ))
 
-        self.assertEqual(
-            [c.args[0] for c in reopen.call_args_list], [7, 7, None, 8]
-        )
+        self.assertEqual(reopen.calls[:4], [7, 7, None, 8])
         self.assertEqual(self.redis.get(relay.dead_stream_key(7)), "keeps_closing")
 
     @patch.object(relay, "release_profile_slot")
@@ -499,6 +661,49 @@ class RelayViewTests(SimpleTestCase):
         mock_service.is_channel_unavailable_for_new_clients.return_value = True
         stream_ts(self._request("?output_format=hls"), "chan-uuid")
         mock_handle.assert_not_called()
+
+
+class RelayOpenWaitTests(SimpleTestCase):
+    def _handle(self, target):
+        import gevent
+
+        from apps.proxy.live_proxy import views
+
+        pending = gevent.spawn(target)
+        with patch.object(views.relay, "spawn_open", return_value=pending), patch.object(
+            views, "ProxyServer"
+        ) as mock_server, fast_config(RELAY_START_WAIT_SECONDS=0.05):
+            mock_server.get_instance.return_value.redis_client = FakeRedis()
+            return views._handle_relay_stream(
+                MagicMock(), "chan-uuid", "c1", None, "10.0.0.2", "PlayerUA"
+            ), pending
+
+    def test_slow_open_answers_right_away(self):
+        import gevent
+
+        upstream = MagicMock(stream_id=7, profile_id=70, content_type="video/mp2t")
+        response, pending = self._handle(lambda: (gevent.sleep(0.3), upstream)[1])
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Content-Type"], "video/mp2t")
+        with patch.object(relay, "release_profile_slot") as mock_release:
+            response.close()
+            pending.join()
+            gevent.sleep(0)
+            mock_release.assert_called_once_with(70, ANY)
+
+    def test_fast_hls_open_uses_regular_proxy(self):
+        def hls():
+            raise RelayFallbackToProxy()
+
+        response, _ = self._handle(hls)
+        self.assertIsNone(response)
+
+    def test_fast_failed_open_answers_503(self):
+        def fail():
+            raise RelayUnavailable("nothing opens")
+
+        response, _ = self._handle(fail)
+        self.assertEqual(response.status_code, 503)
 
 
 class RelayConnectionTrackingTests(SimpleTestCase):

@@ -149,6 +149,11 @@ class TSConfig(BaseConfig):
     RELAY_SLOW_WINDOW_SECONDS = 30    # Window for the "slower than real time" check
     RELAY_SLOW_RATIO = 0.9            # Media seconds per wall second under this: log it
     RELAY_READ_SIZE = 64 * 1024       # Bytes per upstream read
+    RELAY_START_WAIT_SECONDS = 2      # Open wait before answering the player with keepalives
+    RELAY_KEEPALIVE_SECONDS = 1       # TS null packets this often while no data is ready
+    RELAY_GIVE_UP_SECONDS = 60        # End the player connection after this long without data
+    RELAY_RETRY_DELAY_SECONDS = 2     # Pause between reconnect attempts that found nothing
+    RELAY_FORWARD_PLAYER_USER_AGENT = True  # Send the player's User-Agent to the provider
 
     # Stream health and recovery settings
     MAX_HEALTH_RECOVERY_ATTEMPTS = 2     # Maximum times to attempt recovery for a single stream
