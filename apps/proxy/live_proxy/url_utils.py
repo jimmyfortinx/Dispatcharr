@@ -18,6 +18,7 @@ from apps.m3u.connection_pool import (
     profile_available_for_channel_switch,
 )
 from apps.m3u.stalker import StalkerClient, StalkerError
+from core.models import passes_stream_through
 from .utils import get_logger
 import requests
 
@@ -175,7 +176,7 @@ def _build_runtime_stream_info(
     else:
         stream_url = _resolve_live_stream_url(stream, m3u_account, profile)
 
-    transcode = not (stream_profile.is_proxy() or stream_profile is None)
+    transcode = not passes_stream_through(stream_profile)
     profile_value = stream_profile.id
 
     return {
@@ -447,10 +448,7 @@ def _resolve_channel_assignment(
             stream_profile_id = override_stream_profile_id
         else:
             stream_profile = channel.get_stream_profile()
-            if stream_profile.is_proxy() or stream_profile is None:
-                transcode = False
-            else:
-                transcode = True
+            transcode = not passes_stream_through(stream_profile)
 
             stream_profile_id = stream_profile.id
 
@@ -568,7 +566,7 @@ def generate_stream_url(
                 else:
                     stream_profile = stream.get_stream_profile()
                     logger.debug(f"Using stream profile: {stream_profile.name}")
-                    transcode = not stream_profile.is_proxy()
+                    transcode = not passes_stream_through(stream_profile)
                     stream_profile_id = stream_profile.id
 
                 return stream_url, stream_user_agent, stream_context.get('input_headers'), transcode, stream_profile_id, slot_reserved, None, stream.id

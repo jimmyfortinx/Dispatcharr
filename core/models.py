@@ -50,6 +50,9 @@ class UserAgent(models.Model):
 
 PROXY_PROFILE_NAME = "Proxy"
 REDIRECT_PROFILE_NAME = "Redirect"
+# Relay: one upstream connection per viewer, fetched by Dispatcharr (so through
+# its VPN) and passed to the player as received. The player does the buffering.
+RELAY_PROFILE_NAME = "Relay"
 FFMPEG_PROFILE_NAME = "FFmpeg"
 
 
@@ -153,6 +156,9 @@ class StreamProfile(models.Model):
             return True
         return False
 
+    def is_relay(self):
+        return bool(self.locked and self.name == RELAY_PROFILE_NAME)
+
     def build_command(
         self,
         stream_url,
@@ -162,7 +168,7 @@ class StreamProfile(models.Model):
         tvg_id=None,
     ):
 
-        if self.is_proxy():
+        if self.is_proxy() or self.is_relay():
             return []
 
         replacements = {
@@ -186,6 +192,16 @@ class StreamProfile(models.Model):
         for key, value in replacements.items():
             part = part.replace(key, value)
         return part
+
+
+def is_relay_profile(profile):
+    """True for the locked Relay profile. False for anything else, mocks included."""
+    return isinstance(profile, StreamProfile) and profile.is_relay()
+
+
+def passes_stream_through(profile):
+    """True when the profile needs no transcode command (Proxy or Relay)."""
+    return profile is None or profile.is_proxy() or is_relay_profile(profile)
 
 
 class OutputProfile(models.Model):

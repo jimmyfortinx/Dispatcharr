@@ -1,0 +1,451 @@
+"""Relay profile: pass-through upstream with dead-stream detection."""
+
+import fnmatch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import requests
+from django.test import RequestFactory, SimpleTestCase
+
+from apps.channels.models import Channel
+from apps.proxy.live_proxy import relay
+from apps.proxy.live_proxy.relay import (
+    DEAD_CLOCK_FROZEN,
+    PCR_HZ,
+    RelayFallbackToProxy,
+    RelayHealthMonitor,
+    RelayUnavailable,
+    find_first_pcr,
+    open_relay_upstream,
+    ordered_candidates,
+    read_pcr,
+    relay_generator,
+)
+
+
+class FakeRedis:
+    """Just enough of redis-py for the relay code."""
+
+    def __init__(self):
+        self.data = {}
+        self.ttl = {}
+
+    def set(self, key, value, ex=None):
+        self.data[key] = value
+        if ex:
+            self.ttl[key] = ex
+
+    def get(self, key):
+        return self.data.get(key)
+
+    def exists(self, key):
+        return 1 if key in self.data else 0
+
+    def delete(self, *keys):
+        for key in keys:
+            self.data.pop(key, None)
+
+    def expire(self, key, ttl):
+        if key in self.data:
+            self.ttl[key] = ttl
+
+    def hset(self, key, mapping):
+        self.data.setdefault(key, {}).update(mapping)
+
+    def hmget(self, key, *fields):
+        value = self.data.get(key, {})
+        return [value.get(f) for f in fields]
+
+    def scan_iter(self, match, count=None):
+        return [k for k in list(self.data) if fnmatch.fnmatch(k, match)]
+
+    def pipeline(self):
+        redis = self
+        calls = []
+
+        class Pipe:
+            def __getattr__(self, name):
+                def call(*args, **kwargs):
+                    calls.append((name, args, kwargs))
+                return call
+
+            def execute(self):
+                for name, args, kwargs in calls:
+                    getattr(redis, name)(*args, **kwargs)
+
+        return Pipe()
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def ts_packet(pcr=None, pid=0x100):
+    """One 188-byte TS packet, with a PCR when given."""
+    header = bytes([0x47, (pid >> 8) & 0x1F, pid & 0xFF])
+    if pcr is None:
+        return header + bytes([0x10]) + b"\xff" * 184
+    base = pcr
+    pcr_bytes = bytes([
+        (base >> 25) & 0xFF,
+        (base >> 17) & 0xFF,
+        (base >> 9) & 0xFF,
+        (base >> 1) & 0xFF,
+        ((base & 1) << 7) | 0x7E,
+        0x00,
+    ])
+    adaptation = bytes([7, 0x10]) + pcr_bytes
+    return header + bytes([0x30]) + adaptation + b"\xff" * (184 - len(adaptation))
+
+
+def chunk(pcr=None, packets=10):
+    first = ts_packet(pcr)
+    return first + ts_packet() * (packets - 1)
+
+
+class PcrParsingTests(SimpleTestCase):
+    def test_reads_pcr_base(self):
+        self.assertEqual(read_pcr(ts_packet(123456789)), 123456789)
+
+    def test_packet_without_adaptation_field_has_no_pcr(self):
+        self.assertIsNone(read_pcr(ts_packet()))
+
+    def test_finds_pcr_after_a_preamble(self):
+        data = b"junk" + ts_packet() + ts_packet(5000) + ts_packet()
+        self.assertEqual(find_first_pcr(data), (True, 5000))
+
+    def test_non_ts_data(self):
+        self.assertEqual(find_first_pcr(b"<html>" + b"x" * 1000), (False, None))
+
+
+class HealthMonitorTests(SimpleTestCase):
+    def setUp(self):
+        self.clock = Clock()
+        self.monitor = RelayHealthMonitor(
+            clock_frozen_seconds=15, slow_window_seconds=30, slow_ratio=0.9, now=self.clock
+        )
+
+    def _play(self, seconds, media_speed=1.0, start_pcr=0, step=1.0):
+        pcr = start_pcr
+        result = None
+        elapsed = 0.0
+        while elapsed < seconds:
+            self.clock.t += step
+            elapsed += step
+            pcr += int(step * media_speed * PCR_HZ)
+            result = self.monitor.feed(chunk(pcr)) or result
+        return result, pcr
+
+    def test_healthy_stream_is_not_dead_nor_slow(self):
+        result, _ = self._play(60)
+        self.assertIsNone(result)
+        self.assertIsNone(self.monitor.slow_event)
+        self.assertAlmostEqual(self.monitor.media_seconds, 59, delta=1)
+
+    def test_frozen_clock_is_dead(self):
+        _, pcr = self._play(5)
+        result = None
+        for _ in range(20):
+            self.clock.t += 1
+            result = self.monitor.feed(chunk(pcr))
+            if result:
+                break
+        self.assertEqual(result, DEAD_CLOCK_FROZEN)
+
+    def test_only_null_packets_is_dead(self):
+        self._play(5)
+        result = None
+        for _ in range(20):
+            self.clock.t += 1
+            result = self.monitor.feed(chunk(None))
+            if result:
+                break
+        self.assertEqual(result, DEAD_CLOCK_FROZEN)
+
+    def test_player_pause_with_few_samples_is_not_dead(self):
+        _, pcr = self._play(5)
+        # The player stopped reading for 40 s: one read when it comes back.
+        self.clock.t += 40
+        self.assertIsNone(self.monitor.feed(chunk(pcr)))
+
+    def test_backward_jump_is_a_discontinuity_not_a_death(self):
+        _, pcr = self._play(10, start_pcr=50 * PCR_HZ)
+        result, _ = self._play(10, start_pcr=0)
+        self.assertIsNone(result)
+        self.assertEqual(self.monitor.discontinuities, 1)
+
+    def test_slow_stream_is_reported_not_dead(self):
+        result, _ = self._play(40, media_speed=0.5)
+        self.assertIsNone(result)
+        self.assertIsNotNone(self.monitor.slow_event)
+        self.assertLess(self.monitor.slow_event["ratio"], 0.9)
+
+    def test_non_ts_stream_is_never_dead(self):
+        for _ in range(60):
+            self.clock.t += 1
+            self.assertIsNone(self.monitor.feed(b"\x00" * 4096))
+
+
+def make_profile(pid, account_id=1, is_default=True):
+    return SimpleNamespace(
+        id=pid,
+        is_default=is_default,
+        m3u_account=SimpleNamespace(id=account_id),
+        search_pattern="",
+        replace_pattern="",
+    )
+
+
+def make_stream(sid, profiles, account_id=1):
+    account = MagicMock()
+    account.id = account_id
+    account.is_active = True
+    account.profiles.filter.return_value = profiles
+    return SimpleNamespace(id=sid, m3u_account=account)
+
+
+def make_channel(streams):
+    channel = MagicMock()
+    channel.uuid = "chan-uuid"
+    channel.streams.select_related.return_value.order_by.return_value = streams
+    return channel
+
+
+def ok_response(content_type="video/mp2t", url="http://provider/live/1.ts", status=200):
+    response = MagicMock()
+    response.status_code = status
+    response.headers = {"Content-Type": content_type}
+    response.url = url
+    return response
+
+
+class SelectionTests(SimpleTestCase):
+    def setUp(self):
+        self.redis = FakeRedis()
+        self.p1, self.p2 = make_profile(11), make_profile(22, account_id=2)
+        self.s1 = make_stream(1, [self.p1])
+        self.s2 = make_stream(2, [self.p2], account_id=2)
+        self.channel = make_channel([self.s1, self.s2])
+
+    def test_dead_streams_go_last(self):
+        self.redis.set(relay.dead_stream_key(1), "no_data")
+        order = [s.id for s, _ in ordered_candidates(self.channel, self.redis)]
+        self.assertEqual(order, [2, 1])
+
+    def test_allowed_profiles_restrict_candidates(self):
+        allowed = {2: [self.p2]}
+        order = [s.id for s, _ in ordered_candidates(self.channel, self.redis, allowed)]
+        self.assertEqual(order, [2])
+
+    @patch.object(relay, "release_profile_slot")
+    @patch.object(relay, "reserve_profile_slot", return_value=(True, 1, None))
+    @patch.object(relay, "_resolve_url", return_value=("http://provider/live/1.ts", {}))
+    @patch.object(relay, "_open_upstream")
+    def test_refused_stream_moves_to_next(self, mock_open, _resolve, _reserve, mock_release):
+        session = MagicMock()
+        mock_open.side_effect = [(session, ok_response(status=403)), (session, ok_response())]
+
+        upstream = open_relay_upstream(self.channel, "c1", self.redis)
+
+        self.assertEqual(upstream.stream_id, 2)
+        self.assertEqual(upstream.profile_id, 22)
+        mock_release.assert_called_once_with(11, self.redis)
+        self.assertTrue(self.redis.exists(relay.dead_stream_key(1)))
+
+    @patch.object(relay, "release_profile_slot")
+    @patch.object(relay, "reserve_profile_slot", return_value=(False, 1, "profile_full"))
+    def test_all_profiles_full(self, _reserve, _release):
+        with self.assertRaises(RelayUnavailable) as ctx:
+            open_relay_upstream(self.channel, "c1", self.redis)
+        self.assertTrue(ctx.exception.capacity)
+
+    @patch.object(relay, "release_profile_slot")
+    @patch.object(relay, "reserve_profile_slot", return_value=(True, 1, None))
+    @patch.object(relay, "_resolve_url", return_value=("http://provider/live/1.m3u8", {}))
+    @patch.object(relay, "_open_upstream")
+    def test_hls_upstream_falls_back_to_proxy(self, mock_open, _resolve, _reserve, mock_release):
+        mock_open.return_value = (
+            MagicMock(),
+            ok_response("application/vnd.apple.mpegurl", url="http://provider/live/1.m3u8"),
+        )
+        with self.assertRaises(RelayFallbackToProxy):
+            open_relay_upstream(self.channel, "c1", self.redis)
+        mock_release.assert_called_once_with(11, self.redis)
+
+
+class GeneratorTests(SimpleTestCase):
+    def setUp(self):
+        self.redis = FakeRedis()
+        self.clock = Clock()
+
+    def _upstream(self, chunks):
+        response = MagicMock()
+
+        def iter_content(chunk_size):
+            for item in chunks:
+                if isinstance(item, Exception):
+                    raise item
+                self.clock.t += 1
+                yield item
+
+        response.iter_content.side_effect = iter_content
+        return relay.RelayUpstream(
+            stream_id=7, profile_id=70, url="http://provider/x.ts",
+            response=response, session=MagicMock(), content_type="video/mp2t",
+        )
+
+    @patch.object(relay, "release_profile_slot")
+    def test_bytes_pass_through_unchanged(self, mock_release):
+        data = [chunk(i * PCR_HZ) for i in range(5)]
+        upstream = self._upstream(data)
+        out = list(relay_generator(upstream, "c1", "chan", self.redis, now=self.clock))
+        self.assertEqual(out, data)
+        mock_release.assert_called_once_with(70, self.redis)
+        self.assertFalse(self.redis.exists(relay.client_key("c1")))
+        self.assertFalse(self.redis.exists(relay.dead_stream_key(7)))
+
+    @patch.object(relay, "release_profile_slot")
+    def test_no_data_marks_stream_dead(self, mock_release):
+        from urllib3.exceptions import ReadTimeoutError
+
+        timeout = requests.exceptions.ConnectionError(ReadTimeoutError(None, None, "timed out"))
+        upstream = self._upstream([chunk(0), timeout])
+        out = list(relay_generator(upstream, "c1", "chan", self.redis, now=self.clock))
+        self.assertEqual(len(out), 1)
+        self.assertEqual(self.redis.get(relay.dead_stream_key(7)), relay.DEAD_NO_DATA)
+        mock_release.assert_called_once_with(70, self.redis)
+
+    @patch.object(relay, "release_profile_slot")
+    def test_connection_reset_ends_without_marking_dead(self, mock_release):
+        reset = requests.exceptions.ChunkedEncodingError("connection reset")
+        upstream = self._upstream([chunk(0), reset])
+        out = list(relay_generator(upstream, "c1", "chan", self.redis, now=self.clock))
+        self.assertEqual(len(out), 1)
+        self.assertFalse(self.redis.exists(relay.dead_stream_key(7)))
+        mock_release.assert_called_once_with(70, self.redis)
+
+    @patch.object(relay, "release_profile_slot")
+    def test_player_disconnect_releases_slot(self, mock_release):
+        upstream = self._upstream([chunk(i * PCR_HZ) for i in range(10)])
+        gen = relay_generator(upstream, "c1", "chan", self.redis, now=self.clock)
+        next(gen)
+        self.assertTrue(self.redis.exists(relay.client_key("c1")))
+        gen.close()
+        mock_release.assert_called_once_with(70, self.redis)
+        upstream.response.close.assert_called()
+        self.assertFalse(self.redis.exists(relay.client_key("c1")))
+        self.assertFalse(self.redis.exists(relay.dead_stream_key(7)))
+
+    @patch.object(relay, "release_profile_slot")
+    def test_close_before_first_byte_releases_slot(self, mock_release):
+        upstream = self._upstream([chunk(0)])
+        body = relay.RelayStream(upstream, "c1", "chan", self.redis, now=self.clock)
+        iter(body)
+        body.close()
+        mock_release.assert_called_once_with(70, self.redis)
+        upstream.response.close.assert_called()
+
+    @patch.object(relay, "release_profile_slot")
+    def test_close_after_start_releases_slot_once(self, mock_release):
+        upstream = self._upstream([chunk(i * PCR_HZ) for i in range(5)])
+        body = relay.RelayStream(upstream, "c1", "chan", self.redis, now=self.clock)
+        next(iter(body))
+        body.close()
+        mock_release.assert_called_once_with(70, self.redis)
+
+    @patch.object(relay, "release_profile_slot")
+    def test_stop_request_ends_stream(self, _release):
+        upstream = self._upstream([chunk(i * PCR_HZ) for i in range(10)])
+        relay.request_stop(self.redis, "c1")
+        out = list(relay_generator(upstream, "c1", "chan", self.redis, now=self.clock))
+        self.assertLess(len(out), 10)
+
+
+class RelayViewTests(SimpleTestCase):
+    def setUp(self):
+        self.factory = RequestFactory()
+
+    def _channel(self):
+        channel = MagicMock(spec=Channel)
+        channel.get_effective_name.return_value = "Chan"
+        return channel
+
+    def _request(self, query=""):
+        request = self.factory.get(f"/proxy/ts/stream/chan-uuid{query}")
+        request.user = MagicMock(is_authenticated=False)
+        return request
+
+    @patch("apps.proxy.live_proxy.views.close_old_connections")
+    @patch("apps.proxy.live_proxy.views.network_access_allowed", return_value=True)
+    @patch("apps.proxy.live_proxy.views.ProxyServer")
+    @patch("apps.proxy.live_proxy.views.is_relay_profile", return_value=True)
+    @patch("apps.proxy.live_proxy.views._handle_relay_stream")
+    @patch("apps.proxy.live_proxy.views.get_stream_object")
+    def test_relay_channel_uses_relay(self, mock_get, mock_handle, *_):
+        from django.http import HttpResponse
+        from apps.proxy.live_proxy.views import stream_ts
+
+        mock_get.return_value = self._channel()
+        mock_handle.return_value = HttpResponse("relayed")
+        with patch(
+            "apps.proxy.live_proxy.views.CoreSettings.get_default_output_format",
+            return_value="mpegts",
+        ):
+            response = stream_ts(self._request(), "chan-uuid")
+        self.assertEqual(response.content, b"relayed")
+        mock_handle.assert_called_once()
+
+    @patch("apps.proxy.live_proxy.views.close_old_connections")
+    @patch("apps.proxy.live_proxy.views.network_access_allowed", return_value=True)
+    @patch("apps.proxy.live_proxy.views.ProxyServer")
+    @patch("apps.proxy.live_proxy.views.is_relay_profile", return_value=True)
+    @patch("apps.proxy.live_proxy.views._handle_relay_stream")
+    @patch("apps.proxy.live_proxy.views.ChannelService")
+    @patch("apps.proxy.live_proxy.views.get_stream_object")
+    def test_hls_request_skips_relay(self, mock_get, mock_service, mock_handle, *_):
+        from apps.proxy.live_proxy.views import stream_ts
+
+        mock_get.return_value = self._channel()
+        mock_service.is_channel_unavailable_for_new_clients.return_value = True
+        stream_ts(self._request("?output_format=hls"), "chan-uuid")
+        mock_handle.assert_not_called()
+
+
+class RelayConnectionTrackingTests(SimpleTestCase):
+    def setUp(self):
+        self.redis = FakeRedis()
+        self.redis.hset(
+            relay.client_key("c9"),
+            mapping={"user_id": "5", "connected_at": "100.0", "channel_id": "chan-uuid"},
+        )
+
+    def test_relay_viewer_counts_as_a_connection(self):
+        from apps.proxy import utils
+
+        with patch.object(utils.RedisClient, "get_client", return_value=self.redis):
+            connections = utils.get_user_active_connections(5)
+        self.assertEqual(
+            connections,
+            [{"media_id": "chan-uuid", "client_id": "c9", "connected_at": 100.0, "type": "relay"}],
+        )
+
+    def test_limit_termination_asks_relay_to_stop(self):
+        from apps.proxy import utils
+
+        connections = [
+            {"media_id": "chan-uuid", "client_id": "c9", "connected_at": 100.0, "type": "relay"}
+        ]
+        with patch.object(utils.RedisClient, "get_client", return_value=self.redis), patch.object(
+            utils.CoreSettings, "get_user_limits_settings", return_value={}
+        ):
+            self.assertTrue(utils.attempt_stream_termination(5, "new", connections))
+        self.assertTrue(self.redis.exists(relay.stop_key("c9")))
+
+    def test_vpn_guard_sees_relay_viewers(self):
+        from apps.m3u import vpn_guard
+
+        self.assertIn("relay:client:*", vpn_guard.ACTIVE_CONNECTION_PATTERNS)

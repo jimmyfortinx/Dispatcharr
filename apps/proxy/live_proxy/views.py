@@ -22,7 +22,8 @@ from apps.channels.access import channels_queryset_for_user
 from apps.channels.models import Channel, Stream
 from apps.accounts.models import User
 from apps.accounts.xc_auth import authorize_xc_client
-from core.models import CoreSettings, PROXY_PROFILE_NAME, StreamProfile
+from core.models import CoreSettings, PROXY_PROFILE_NAME, StreamProfile, is_relay_profile
+from . import relay
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
 from apps.accounts.permissions import IsAdmin
@@ -514,6 +515,41 @@ def _handle_redirect_stream(channel, channel_id, client_id, user, allowed_m3u_pr
             logger.warning(f"[{client_id}] Failed to release stream before redirect")
 
 
+def _handle_relay_stream(channel, channel_id, client_id, user, client_ip, client_user_agent):
+    """Open a private upstream for this viewer and pass it through.
+
+    Returns None when the stream is HLS, so the caller uses the regular proxy.
+    """
+    from apps.m3u.utils import get_allowed_m3u_profiles
+
+    allowed_m3u_profiles = get_allowed_m3u_profiles(user) if user else None
+    redis_client = ProxyServer.get_instance().redis_client
+    try:
+        upstream = relay.open_relay_upstream(
+            channel, client_id, redis_client, allowed_m3u_profiles
+        )
+    except relay.RelayFallbackToProxy:
+        return None
+    except relay.RelayUnavailable as e:
+        logger.info(f"[{client_id}] Relay unavailable for channel {channel_id}: {e}")
+        return JsonResponse({"error": str(e)}, status=503)
+
+    response = StreamingHttpResponse(
+        streaming_content=relay.RelayStream(
+            upstream,
+            client_id,
+            channel_id,
+            redis_client,
+            user=user,
+            client_ip=client_ip,
+            user_agent=client_user_agent,
+        ),
+        content_type=relay.relay_content_type(upstream),
+    )
+    response["Cache-Control"] = "no-cache"
+    return response
+
+
 def _stream_ts_impl(
     request,
     channel_id,
@@ -605,6 +641,25 @@ def _stream_ts_impl(
                     f"[{client_id}] Client connected with user agent: {client_user_agent}"
                 )
                 break
+
+        # Relay: a private upstream connection passed through as received. Only
+        # for plain MPEG-TS; an HLS/fMP4 request uses the regular proxy, which
+        # treats the Relay profile like Proxy.
+        if (
+            not force_redirect
+            and isinstance(channel, Channel)
+            and is_relay_profile(stream_profile)
+            and _resolve_output_format(user, force_output_format, request) == "mpegts"
+        ):
+            if user and not check_user_stream_limits(
+                user, client_id, media_id=channel_id
+            ):
+                return _stream_limit_response(user)
+            relay_response = _handle_relay_stream(
+                channel, channel_id, client_id, user, client_ip, client_user_agent
+            )
+            if relay_response is not None:
+                return relay_response
 
         # Redirect-vs-preview decision before any running-worker check so a
         # normal Redirect viewer never attaches to a skip_redirect preview.

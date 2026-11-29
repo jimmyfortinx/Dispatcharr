@@ -136,6 +136,17 @@ class TSConfig(BaseConfig):
     # spirit of the legacy hls_proxy CLIENT_TIMEOUT_FACTOR approach.
     HLS_CLIENT_GHOST_SEGMENTS = 3
 
+    # Relay profile (code-level): one upstream connection per viewer, passed
+    # through as received. Dispatcharr only watches the bytes.
+    RELAY_CONNECT_TIMEOUT = 5         # Seconds to open the upstream connection
+    RELAY_NO_DATA_SECONDS = 10        # No byte from upstream for this long: dead
+    RELAY_CLOCK_FROZEN_SECONDS = 15   # Bytes arrive but the PCR clock does not move: dead
+    RELAY_DEAD_STREAM_TTL = 120       # Seconds a dead stream is tried last on reconnect
+    RELAY_START_BUDGET_SECONDS = 20   # Time to find a stream that opens
+    RELAY_SLOW_WINDOW_SECONDS = 30    # Window for the "slower than real time" check
+    RELAY_SLOW_RATIO = 0.9            # Media seconds per wall second under this: log it
+    RELAY_READ_SIZE = 64 * 1024       # Bytes per upstream read
+
     # Stream health and recovery settings
     MAX_HEALTH_RECOVERY_ATTEMPTS = 2     # Maximum times to attempt recovery for a single stream
     MAX_RECONNECT_ATTEMPTS = 5           # Maximum reconnects to try before switching streams

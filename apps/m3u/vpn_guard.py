@@ -31,6 +31,7 @@ ACTIVE_CONNECTION_PATTERNS = (
     "live:channel:*:clients:*",
     "timeshift:channel:*:clients:*",
     "vod_persistent_connection:*",
+    "relay:client:*",
 )
 
 OK = "ok"

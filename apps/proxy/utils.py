@@ -193,6 +193,16 @@ def attempt_stream_termination(user_id, requesting_client_id, active_connections
                 result = ChannelService.stop_client(t['media_id'], t['client_id'])
                 if result.get("status") == "error":
                     logger.warning(f"[stream limits][{requesting_client_id}] Failed to stop client {t['client_id']} on channel {t['media_id']}")
+            elif t['type'] == 'relay':
+                redis_client = RedisClient.get_client()
+                if not redis_client:
+                    return False
+                from apps.proxy.live_proxy.relay import request_stop
+                request_stop(redis_client, t['client_id'])
+                logger.info(
+                    f"[stream limits][{requesting_client_id}] Asked relay client "
+                    f"{t['client_id']} on channel {t['media_id']} to stop"
+                )
             elif t['type'] == 'timeshift':
                 redis_client = RedisClient.get_client()
                 if not redis_client:
@@ -279,6 +289,34 @@ def get_user_active_connections(user_id):
                         })
                     except (ValueError, TypeError):
                         pass
+
+        # Relay viewers: one hash per connection, refreshed while it streams.
+        for key in redis_client.scan_iter(match="relay:client:*", count=1000):
+            if isinstance(key, bytes):
+                key = key.decode("utf-8", errors="replace")
+            client_id = key[len("relay:client:"):]
+            client_user_id, connected_at, channel_id = redis_client.hmget(
+                key, 'user_id', 'connected_at', 'channel_id'
+            )
+            if isinstance(channel_id, bytes):
+                channel_id = channel_id.decode("utf-8", errors="replace")
+            try:
+                owner_matches = user_id is None or (
+                    client_user_id and int(client_user_id) == user_id
+                )
+            except (ValueError, TypeError):
+                owner_matches = False
+            if not owner_matches or not client_id or not channel_id:
+                continue
+            try:
+                connections.append({
+                    'media_id': channel_id,
+                    'client_id': client_id,
+                    'connected_at': float(connected_at) if connected_at else 0,
+                    'type': 'relay',
+                })
+            except (ValueError, TypeError):
+                pass
 
         # Grab VOD. Only sessions with a stream running count: idle hashes stay
         # around for the settle window (and up to connection_ttl) so a reconnect
@@ -379,7 +417,7 @@ def check_user_stream_limits(user, client_id, media_id=None):
         # is already watching, allow it through without counting against the limit.
         # VOD is excluded: connections aren't shared so multiple VOD connections to the
         # same content would mean multiple upstream connections.
-        live_channel_ids = {str(conn['media_id']) for conn in active_connections if conn['type'] == 'live'}
+        live_channel_ids = {str(conn['media_id']) for conn in active_connections if conn['type'] in ('live', 'relay')}
         if ignore_same_channel and media_id and str(media_id) in live_channel_ids:
             logger.debug(f"[stream limits][{client_id}] Same-channel reconnect for {media_id} allowed (ignore_same_channel=True)")
             return True
