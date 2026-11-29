@@ -14,6 +14,12 @@ Dispatcharr still watches the bytes on the way:
 A dead stream closes the player's connection. The player reconnects by itself,
 and the dead stream is tried last for ``RELAY_DEAD_STREAM_TTL`` seconds, so the
 reconnect lands on the channel's next stream when there is one.
+
+When the provider ends the connection itself (end of body or a reset), the
+player's connection stays open: Dispatcharr reopens the same stream with a fresh
+link, or the next one, within ``RELAY_RECONNECT_BUDGET_SECONDS``. Players often
+give up after a few ends of stream in a row, so they must not see these. A stream
+that keeps closing after short sessions is marked dead and the next one is used.
 """
 
 import inspect
@@ -194,6 +200,14 @@ class RelayHealthMonitor:
         self._track_speed(now)
         return None
 
+    def new_upstream(self):
+        """Forget the clock: the next bytes come from a new provider connection."""
+        self._last_sample = None
+        self._last_pcr = None
+        self._last_advance = None
+        self._samples_since_advance = 0
+        self._window.clear()
+
     def _reset_clock(self, pcr, now):
         self._last_pcr = pcr
         self._last_advance = now
@@ -273,8 +287,12 @@ def _active_profiles(m3u_account, allowed_m3u_profiles):
     return default + [p for p in profiles if not p.is_default]
 
 
-def ordered_candidates(channel, redis_client, allowed_m3u_profiles=None):
-    """Channel streams in order, the ones marked dead moved to the end."""
+def ordered_candidates(channel, redis_client, allowed_m3u_profiles=None,
+                       prefer_stream_id=None):
+    """Channel streams in order, the ones marked dead moved to the end.
+
+    ``prefer_stream_id`` goes first when it is not marked dead.
+    """
     alive, dead = [], []
     streams = channel.streams.select_related("m3u_account").order_by("channelstream__order")
     for stream in streams:
@@ -286,6 +304,8 @@ def ordered_candidates(channel, redis_client, allowed_m3u_profiles=None):
             continue
         target = dead if redis_client.exists(dead_stream_key(stream.id)) else alive
         target.append((stream, profiles))
+    if prefer_stream_id is not None:
+        alive.sort(key=lambda item: item[0].id != prefer_stream_id)
     return alive + dead
 
 
@@ -348,18 +368,28 @@ def mark_dead(redis_client, stream_id, reason, client_id):
 
 
 def open_relay_upstream(channel, client_id, redis_client, allowed_m3u_profiles=None,
-                        now: Callable[[], float] = time.monotonic):
+                        now: Callable[[], float] = time.monotonic,
+                        prefer_stream_id=None, reconnect=False):
     """Reserve a provider slot and open the first stream that answers 200.
 
     Raises RelayUnavailable when nothing opens, RelayFallbackToProxy when the
     first working stream is HLS. The returned upstream owns one profile slot.
+
+    ``reconnect`` is for a player that is already receiving bytes: it uses the
+    reconnect budget and skips HLS streams, which cannot be passed through.
     """
-    budget = ConfigHelper.get("RELAY_START_BUDGET_SECONDS", 20)
+    if reconnect:
+        budget = ConfigHelper.get("RELAY_RECONNECT_BUDGET_SECONDS", 15)
+    else:
+        budget = ConfigHelper.get("RELAY_START_BUDGET_SECONDS", 20)
     started = now()
     capacity_full = False
     last_error = None
 
-    for stream, profiles in ordered_candidates(channel, redis_client, allowed_m3u_profiles):
+    candidates = ordered_candidates(
+        channel, redis_client, allowed_m3u_profiles, prefer_stream_id=prefer_stream_id
+    )
+    for stream, profiles in candidates:
         if now() - started >= budget:
             logger.warning(f"[{client_id}] Relay start budget spent for channel {channel.uuid}")
             break
@@ -387,6 +417,9 @@ def open_relay_upstream(channel, client_id, redis_client, allowed_m3u_profiles=N
                 response.close()
                 session.close()
                 release_profile_slot(profile.id, redis_client)
+                if reconnect:
+                    logger.info(f"[{client_id}] Relay: stream {stream.id} is HLS, skipped")
+                    continue
                 logger.info(
                     f"[{client_id}] Relay: stream {stream.id} is HLS, using the regular proxy"
                 )
@@ -450,40 +483,110 @@ def _register(redis_client, client_id, channel_id, upstream, user, client_ip, us
     pipe.execute()
 
 
+def _update_registration(redis_client, client_id, upstream):
+    try:
+        redis_client.hset(
+            client_key(client_id),
+            mapping={
+                "stream_id": str(upstream.stream_id),
+                "m3u_profile_id": str(upstream.profile_id),
+            },
+        )
+    except Exception as e:
+        logger.debug(f"[{client_id}] Relay could not update registration: {e}")
+
+
+def _chunks(upstream):
+    return upstream.response.iter_content(
+        chunk_size=ConfigHelper.get("RELAY_READ_SIZE", 64 * 1024)
+    )
+
+
 def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
-                    client_ip=None, user_agent=None, now: Callable[[], float] = time.monotonic):
-    """Yield upstream bytes unchanged until either side ends or the stream dies."""
+                    client_ip=None, user_agent=None, reopen=None,
+                    now: Callable[[], float] = time.monotonic):
+    """Yield upstream bytes unchanged until the player leaves or the stream dies.
+
+    ``reopen(prefer_stream_id)`` opens a new upstream after the provider ended
+    the connection; without it, that end also ends the player's connection.
+    """
     monitor = RelayHealthMonitor(
         clock_frozen_seconds=ConfigHelper.get("RELAY_CLOCK_FROZEN_SECONDS", 15),
         slow_window_seconds=ConfigHelper.get("RELAY_SLOW_WINDOW_SECONDS", 30),
         slow_ratio=ConfigHelper.get("RELAY_SLOW_RATIO", 0.9),
         now=now,
     )
+    short_session_seconds = ConfigHelper.get("RELAY_SHORT_SESSION_SECONDS", 10)
+    max_short_sessions = ConfigHelper.get("RELAY_MAX_SHORT_SESSIONS", 3)
     started = now()
     end_reason = "client_closed"
     dead_reason = None
+    reconnects = 0
+    short_sessions = 0
     try:
         _register(redis_client, client_id, channel_id, upstream, user, client_ip, user_agent)
         last_heartbeat = now()
-        chunks = upstream.response.iter_content(
-            chunk_size=ConfigHelper.get("RELAY_READ_SIZE", 64 * 1024)
-        )
+        session_started = now()
+        chunks = _chunks(upstream)
         while True:
             t0 = now()
+            upstream_end = None
             try:
                 chunk = next(chunks)
             except StopIteration:
-                end_reason = "upstream_closed"
-                break
+                upstream_end = "upstream_closed"
             except requests.exceptions.RequestException as e:
                 if is_read_timeout(e):
                     # The read timeout is RELAY_NO_DATA_SECONDS.
                     dead_reason = DEAD_NO_DATA
                     end_reason = DEAD_NO_DATA
+                    break
+                upstream_end = f"upstream_error ({type(e).__name__})"
+
+            if upstream_end:
+                # The provider ended this connection: reopen, keep the player.
+                end_reason = upstream_end
+                if reopen is None:
+                    break
+                session_length = t0 - session_started
+                if session_length < short_session_seconds:
+                    short_sessions += 1
                 else:
-                    # The provider cut the connection: the player reconnects.
-                    end_reason = f"upstream_error ({type(e).__name__})"
-                break
+                    short_sessions = 0
+                previous = upstream
+                prefer = previous.stream_id
+                if short_sessions >= max_short_sessions:
+                    logger.warning(
+                        f"[{client_id}] Relay stream {previous.stream_id} closed "
+                        f"{short_sessions} times in under {short_session_seconds}s; "
+                        f"moving to the next stream"
+                    )
+                    mark_dead(redis_client, previous.stream_id, "keeps_closing", client_id)
+                    short_sessions = 0
+                    prefer = None
+                upstream = None
+                close_upstream(previous, client_id, redis_client, forget_client=False)
+                try:
+                    upstream = reopen(prefer)
+                except (RelayUnavailable, RelayFallbackToProxy) as e:
+                    end_reason = f"{upstream_end}, reconnect failed"
+                    logger.warning(
+                        f"[{client_id}] Relay could not reconnect on channel {channel_id} "
+                        f"after {upstream_end}: {e}"
+                    )
+                    break
+                reconnects += 1
+                logger.info(
+                    f"[{client_id}] Relay reconnected on channel {channel_id} after "
+                    f"{upstream_end} ({session_length:.0f}s): stream {previous.stream_id} -> "
+                    f"{upstream.stream_id} (reconnect {reconnects})"
+                )
+                _update_registration(redis_client, client_id, upstream)
+                monitor.new_upstream()
+                session_started = now()
+                chunks = _chunks(upstream)
+                continue
+
             t1 = now()
             if not chunk:
                 continue
@@ -521,7 +624,7 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
         raise
     finally:
         duration = now() - started
-        if dead_reason:
+        if dead_reason and upstream is not None:
             mark_dead(redis_client, upstream.stream_id, dead_reason, client_id)
             logger.warning(
                 f"[{client_id}] Relay stream {upstream.stream_id} looks dead ({end_reason}) "
@@ -533,14 +636,23 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
             f"[{client_id}] Relay ended on channel {channel_id}: {end_reason}, "
             f"{duration:.0f}s, {monitor.bytes / 1_000_000:.1f} MB, "
             f"media {monitor.media_seconds:.0f}s, discontinuities {monitor.discontinuities}, "
-            f"waiting on upstream {monitor.upstream_wait:.1f}s, "
+            f"reconnects {reconnects}, waiting on upstream {monitor.upstream_wait:.1f}s, "
             f"on player {monitor.client_wait:.1f}s"
         )
-        close_upstream(upstream, client_id, redis_client)
+        if upstream is not None:
+            close_upstream(upstream, client_id, redis_client)
+        else:
+            try:
+                redis_client.delete(client_key(client_id))
+            except Exception:
+                pass
 
 
-def close_upstream(upstream, client_id, redis_client):
-    """Close the provider connection and give its slot back."""
+def close_upstream(upstream, client_id, redis_client, forget_client=True):
+    """Close the provider connection and give its slot back.
+
+    ``forget_client=False`` keeps the viewer registered (reconnect in progress).
+    """
     for closer in (upstream.response.close, upstream.session.close):
         try:
             closer()
@@ -550,6 +662,8 @@ def close_upstream(upstream, client_id, redis_client):
         release_profile_slot(upstream.profile_id, redis_client)
     except Exception as e:
         logger.warning(f"[{client_id}] Relay could not release profile slot: {e}")
+    if not forget_client:
+        return
     try:
         redis_client.delete(client_key(client_id))
     except Exception:

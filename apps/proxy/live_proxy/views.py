@@ -534,6 +534,16 @@ def _handle_relay_stream(channel, channel_id, client_id, user, client_ip, client
         logger.info(f"[{client_id}] Relay unavailable for channel {channel_id}: {e}")
         return JsonResponse({"error": str(e)}, status=503)
 
+    def reopen(prefer_stream_id):
+        return relay.open_relay_upstream(
+            channel,
+            client_id,
+            redis_client,
+            allowed_m3u_profiles,
+            prefer_stream_id=prefer_stream_id,
+            reconnect=True,
+        )
+
     response = StreamingHttpResponse(
         streaming_content=relay.RelayStream(
             upstream,
@@ -543,6 +553,7 @@ def _handle_relay_stream(channel, channel_id, client_id, user, client_ip, client
             user=user,
             client_ip=client_ip,
             user_agent=client_user_agent,
+            reopen=reopen,
         ),
         content_type=relay.relay_content_type(upstream),
     )

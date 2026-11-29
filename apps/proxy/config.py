@@ -143,6 +143,9 @@ class TSConfig(BaseConfig):
     RELAY_CLOCK_FROZEN_SECONDS = 15   # Bytes arrive but the PCR clock does not move: dead
     RELAY_DEAD_STREAM_TTL = 120       # Seconds a dead stream is tried last on reconnect
     RELAY_START_BUDGET_SECONDS = 20   # Time to find a stream that opens
+    RELAY_RECONNECT_BUDGET_SECONDS = 15  # Time to reopen after the provider closes, player kept
+    RELAY_SHORT_SESSION_SECONDS = 10  # An upstream that closes sooner counts as short
+    RELAY_MAX_SHORT_SESSIONS = 3      # Short sessions in a row before moving to the next stream
     RELAY_SLOW_WINDOW_SECONDS = 30    # Window for the "slower than real time" check
     RELAY_SLOW_RATIO = 0.9            # Media seconds per wall second under this: log it
     RELAY_READ_SIZE = 64 * 1024       # Bytes per upstream read

@@ -236,6 +236,26 @@ class SelectionTests(SimpleTestCase):
         order = [s.id for s, _ in ordered_candidates(self.channel, self.redis)]
         self.assertEqual(order, [2, 1])
 
+    def test_preferred_stream_goes_first_unless_dead(self):
+        order = [s.id for s, _ in ordered_candidates(self.channel, self.redis, prefer_stream_id=2)]
+        self.assertEqual(order, [2, 1])
+        self.redis.set(relay.dead_stream_key(2), "no_data")
+        order = [s.id for s, _ in ordered_candidates(self.channel, self.redis, prefer_stream_id=2)]
+        self.assertEqual(order, [1, 2])
+
+    @patch.object(relay, "release_profile_slot")
+    @patch.object(relay, "reserve_profile_slot", return_value=(True, 1, None))
+    @patch.object(relay, "_resolve_url", return_value=("http://provider/live/1.ts", {}))
+    @patch.object(relay, "_open_upstream")
+    def test_reconnect_skips_hls_streams(self, mock_open, _resolve, _reserve, mock_release):
+        mock_open.side_effect = [
+            (MagicMock(), ok_response("application/vnd.apple.mpegurl")),
+            (MagicMock(), ok_response()),
+        ]
+        upstream = open_relay_upstream(self.channel, "c1", self.redis, reconnect=True)
+        self.assertEqual(upstream.stream_id, 2)
+        mock_release.assert_called_once_with(11, self.redis)
+
     def test_allowed_profiles_restrict_candidates(self):
         allowed = {2: [self.p2]}
         order = [s.id for s, _ in ordered_candidates(self.channel, self.redis, allowed)]
@@ -282,7 +302,7 @@ class GeneratorTests(SimpleTestCase):
         self.redis = FakeRedis()
         self.clock = Clock()
 
-    def _upstream(self, chunks):
+    def _upstream(self, chunks, stream_id=7, profile_id=70):
         response = MagicMock()
 
         def iter_content(chunk_size):
@@ -294,9 +314,75 @@ class GeneratorTests(SimpleTestCase):
 
         response.iter_content.side_effect = iter_content
         return relay.RelayUpstream(
-            stream_id=7, profile_id=70, url="http://provider/x.ts",
+            stream_id=stream_id, profile_id=profile_id, url="http://provider/x.ts",
             response=response, session=MagicMock(), content_type="video/mp2t",
         )
+
+    @patch.object(relay, "release_profile_slot")
+    def test_provider_close_reconnects_without_ending_player(self, mock_release):
+        first = [chunk(i * PCR_HZ) for i in range(3)]
+        second = [chunk(i * PCR_HZ) for i in range(100, 103)]
+        reopened = self._upstream(second, stream_id=8, profile_id=80)
+        reopen = MagicMock(return_value=reopened)
+
+        gen = relay_generator(
+            self._upstream(first), "c1", "chan", self.redis, reopen=reopen, now=self.clock
+        )
+        out = [next(gen) for _ in range(4)]
+
+        self.assertEqual(out, first + second[:1])
+        reopen.assert_called_once_with(7)
+        mock_release.assert_called_once_with(70, self.redis)
+        registration = self.redis.data[relay.client_key("c1")]
+        self.assertEqual(registration["stream_id"], "8")
+        self.assertEqual(registration["m3u_profile_id"], "80")
+        self.assertFalse(self.redis.exists(relay.dead_stream_key(7)))
+        gen.close()
+        self.assertEqual(mock_release.call_count, 2)
+        self.assertFalse(self.redis.exists(relay.client_key("c1")))
+
+    @patch.object(relay, "release_profile_slot")
+    def test_connection_reset_reconnects(self, mock_release):
+        reset = requests.exceptions.ChunkedEncodingError("connection reset")
+        reopened = self._upstream([chunk(5 * PCR_HZ)], stream_id=7, profile_id=70)
+        reopen = MagicMock(side_effect=[reopened, RelayUnavailable("done")])
+
+        out = list(relay_generator(
+            self._upstream([chunk(0), reset]), "c1", "chan", self.redis,
+            reopen=reopen, now=self.clock,
+        ))
+
+        self.assertEqual(len(out), 2)
+        self.assertEqual(reopen.call_args_list[0].args, (7,))
+        self.assertFalse(self.redis.exists(relay.dead_stream_key(7)))
+
+    @patch.object(relay, "release_profile_slot")
+    def test_failed_reconnect_ends_player_connection(self, mock_release):
+        reopen = MagicMock(side_effect=RelayUnavailable("nothing opens"))
+
+        out = list(relay_generator(
+            self._upstream([chunk(0)]), "c1", "chan", self.redis,
+            reopen=reopen, now=self.clock,
+        ))
+
+        self.assertEqual(len(out), 1)
+        mock_release.assert_called_once_with(70, self.redis)
+        self.assertFalse(self.redis.exists(relay.client_key("c1")))
+
+    @patch.object(relay, "release_profile_slot")
+    def test_stream_that_keeps_closing_moves_to_next(self, _release):
+        sessions = [self._upstream([chunk(0)]) for _ in range(3)]
+        last = self._upstream([chunk(0)], stream_id=8, profile_id=80)
+        reopen = MagicMock(side_effect=sessions[1:] + [last, RelayUnavailable("done")])
+
+        list(relay_generator(
+            sessions[0], "c1", "chan", self.redis, reopen=reopen, now=self.clock
+        ))
+
+        self.assertEqual(
+            [c.args[0] for c in reopen.call_args_list], [7, 7, None, 8]
+        )
+        self.assertEqual(self.redis.get(relay.dead_stream_key(7)), "keeps_closing")
 
     @patch.object(relay, "release_profile_slot")
     def test_bytes_pass_through_unchanged(self, mock_release):
