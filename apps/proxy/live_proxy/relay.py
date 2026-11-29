@@ -508,15 +508,21 @@ def ordered_candidates(channel, redis_client, allowed_m3u_profiles=None,
     return alive + dead
 
 
-def _resolve_url(stream, profile, player_user_agent=None):
-    """(url, headers) for one stream through one M3U profile."""
+def _resolve_url(stream, profile, player_user_agent=None, stalker_client_cache=None):
+    """(url, headers) for one stream through one M3U profile.
+
+    ``stalker_client_cache`` keeps the authenticated Stalker client between
+    calls, so a reconnect only asks for a new link (no new handshake).
+    """
     from .url_utils import (
         _resolve_live_stream_context,
         _resolve_live_stream_url,
         transform_url,
     )
 
-    context = _resolve_live_stream_context(stream, allow_malformed_link=True)
+    context = _resolve_live_stream_context(
+        stream, stalker_client_cache=stalker_client_cache, allow_malformed_link=True
+    )
     account = profile.m3u_account
     if account.account_type == M3UAccount.Types.STALKER:
         url = transform_url(context["url"], profile.search_pattern, profile.replace_pattern)
@@ -570,7 +576,8 @@ def mark_dead(redis_client, stream_id, reason, client_id):
 
 def open_relay_upstream(channel, client_id, redis_client, allowed_m3u_profiles=None,
                         now: Callable[[], float] = time.monotonic,
-                        prefer_stream_id=None, reconnect=False, player_user_agent=None):
+                        prefer_stream_id=None, reconnect=False, player_user_agent=None,
+                        stalker_client_cache=None):
     """Reserve a provider slot and open the first stream that answers 200.
 
     Raises RelayUnavailable when nothing opens, RelayFallbackToProxy when the
@@ -605,8 +612,13 @@ def open_relay_upstream(channel, client_id, redis_client, allowed_m3u_profiles=N
             continue
 
         session = None
+        attempt_started = now()
+        link_seconds = 0.0
         try:
-            url, headers = _resolve_url(stream, profile, player_user_agent)
+            url, headers = _resolve_url(
+                stream, profile, player_user_agent, stalker_client_cache
+            )
+            link_seconds = now() - attempt_started
             session, response = _open_upstream(url, headers)
             if response.status_code != 200:
                 status = response.status_code
@@ -632,14 +644,17 @@ def open_relay_upstream(channel, client_id, redis_client, allowed_m3u_profiles=N
             last_error = f"stream {stream.id}: {type(e).__name__}"
             logger.warning(
                 f"[{client_id}] Relay could not open stream {stream.id} "
-                f"(profile {profile.id}): {e}; trying the next stream"
+                f"(profile {profile.id}) after {now() - attempt_started:.1f}s "
+                f"(link {link_seconds:.1f}s): {e}; trying the next stream"
             )
             mark_dead(redis_client, stream.id, "open_failed", client_id)
             continue
 
+        total = now() - attempt_started
         logger.info(
             f"[{client_id}] Relay opened stream {stream.id} (profile {profile.id}) "
-            f"for channel {channel.uuid}"
+            f"for channel {channel.uuid} in {total:.1f}s "
+            f"(link {link_seconds:.1f}s, connect {total - link_seconds:.1f}s)"
         )
         return RelayUpstream(
             stream_id=stream.id,
@@ -735,11 +750,51 @@ def _run_with_own_db(fn, *args, **kwargs):
             connections.close_all()
 
 
-def spawn_open(*args, **kwargs):
-    """Start ``open_relay_upstream`` on its own greenlet."""
+def _captured(fn, *args, **kwargs):
+    """Run fn and return (ok, value or exception).
+
+    A greenlet that raises gets its traceback printed by gevent; Relay's
+    expected failures (read timeouts, no stream) would flood the logs.
+    """
+    try:
+        return True, fn(*args, **kwargs)
+    except Exception as e:
+        return False, e
+
+
+def spawn(fn, *args, **kwargs):
     import gevent
 
-    return gevent.spawn(_run_with_own_db, open_relay_upstream, *args, **kwargs)
+    return gevent.spawn(_captured, fn, *args, **kwargs)
+
+
+def outcome(greenlet):
+    """Value of a finished ``spawn`` greenlet; its exception is raised here."""
+    ok, value = greenlet.get()
+    if not ok:
+        raise value
+    return value
+
+
+def close_when_opened(greenlet, client_id, redis_client, forget_client=True):
+    """Close the upstream an open greenlet returns, now or once it is done."""
+
+    def done(g):
+        if not g.successful():
+            return
+        ok, value = g.value
+        if ok and value is not None:
+            close_upstream(value, client_id, redis_client, forget_client=forget_client)
+
+    if greenlet.ready():
+        done(greenlet)
+    else:
+        greenlet.link(done)
+
+
+def spawn_open(*args, **kwargs):
+    """Start ``open_relay_upstream`` on its own greenlet (see ``outcome``)."""
+    return spawn(_run_with_own_db, open_relay_upstream, *args, **kwargs)
 
 
 class _GiveUp(Exception):
@@ -807,7 +862,7 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
         while True:
             greenlet.join(timeout=keepalive_every)
             if greenlet.ready():
-                return greenlet.get()
+                return outcome(greenlet)
             if now() - state["last_data"] >= give_up_seconds:
                 raise _GiveUp()
             if aligner.keepalive_allowed:
@@ -834,7 +889,7 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
             t0 = now()
             upstream_end = None
             dead_reason = None
-            pending = gevent.spawn(_next_chunk, chunks)
+            pending = spawn(_next_chunk, chunks)
             try:
                 chunk = yield from wait_for(pending)
             except requests.exceptions.RequestException as e:
@@ -908,7 +963,7 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
                 return
 
             while upstream is None:
-                pending = gevent.spawn(_run_with_own_db, reopen, prefer)
+                pending = spawn(_run_with_own_db, reopen, prefer)
                 pending_opens = True
                 try:
                     upstream = yield from wait_for(pending)
@@ -919,7 +974,7 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
                     )
                     if now() - state["last_data"] >= give_up_seconds:
                         raise _GiveUp()
-                    pending = gevent.spawn(gevent.sleep, retry_delay)
+                    pending = spawn(gevent.sleep, retry_delay)
                     pending_opens = False
                     yield from wait_for(pending)
                     prefer = None
@@ -948,9 +1003,7 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
         if pending is not None and not pending.ready():
             if pending_opens:
                 # Still opening: close what it opens once it is done.
-                pending.link_value(
-                    lambda g: close_upstream(g.value, client_id, redis_client, forget_client=False)
-                )
+                close_when_opened(pending, client_id, redis_client, forget_client=False)
             else:
                 pending.kill(block=False)
         duration = now() - started
@@ -1024,12 +1077,7 @@ class RelayStream:
         if self._upstream is not None:
             close_upstream(self._upstream, client_id, redis_client)
         elif self._pending_open is not None:
-            if not self._pending_open.ready():
-                self._pending_open.link_value(
-                    lambda g: close_upstream(g.value, client_id, redis_client)
-                )
-            elif self._pending_open.successful():
-                close_upstream(self._pending_open.value, client_id, redis_client)
+            close_when_opened(self._pending_open, client_id, redis_client)
 
 
 def relay_content_type(upstream):

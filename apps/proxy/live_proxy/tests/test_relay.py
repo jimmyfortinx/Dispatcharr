@@ -299,7 +299,33 @@ class SelectionTests(SimpleTestCase):
     def test_player_user_agent_reaches_url_resolution(self, mock_open, mock_resolve, *_):
         mock_open.return_value = (MagicMock(), ok_response())
         open_relay_upstream(self.channel, "c1", self.redis, player_user_agent="PlayerUA")
-        mock_resolve.assert_called_once_with(self.s1, self.p1, "PlayerUA")
+        mock_resolve.assert_called_once_with(self.s1, self.p1, "PlayerUA", None)
+
+    @patch.object(relay, "release_profile_slot")
+    @patch.object(relay, "reserve_profile_slot", return_value=(True, 1, None))
+    @patch.object(relay, "_open_upstream")
+    def test_stalker_client_cache_reaches_link_resolution(self, mock_open, *_):
+        mock_open.return_value = (MagicMock(), ok_response())
+        cache = {}
+        context = {"url": "http://p/1.ts", "user_agent": "UA", "input_headers": {}}
+        with patch(
+            "apps.proxy.live_proxy.url_utils._resolve_live_stream_context", return_value=context
+        ) as mock_context, patch(
+            "apps.proxy.live_proxy.url_utils._resolve_live_stream_url", return_value="http://p/1.ts"
+        ):
+            self.p1.m3u_account = MagicMock(account_type="XC")
+            open_relay_upstream(self.channel, "c1", self.redis, stalker_client_cache=cache)
+        self.assertIs(mock_context.call_args.kwargs["stalker_client_cache"], cache)
+
+    def test_greenlet_failures_are_handed_to_the_waiter(self):
+        def fail():
+            raise RelayUnavailable("nothing opens")
+
+        greenlet = relay.spawn(fail)
+        greenlet.join()
+        self.assertTrue(greenlet.successful())
+        with self.assertRaises(RelayUnavailable):
+            relay.outcome(greenlet)
 
     def _resolve_headers(self, player_user_agent, **config):
         context = {"url": "http://p/1.ts", "user_agent": "AccountUA", "input_headers": {}}
@@ -428,7 +454,7 @@ class GeneratorTests(SimpleTestCase):
         import gevent
 
         upstream = self._upstream([chunk(0)])
-        pending = gevent.spawn(lambda: (gevent.sleep(0.3), upstream)[1])
+        pending = relay.spawn(lambda: (gevent.sleep(0.3), upstream)[1])
         with fast_config(RELAY_KEEPALIVE_SECONDS=0.05):
             out = list(relay_generator(
                 None, "c1", "chan", self.redis, pending_open=pending, now=self.clock
@@ -439,13 +465,12 @@ class GeneratorTests(SimpleTestCase):
 
     @patch.object(relay, "release_profile_slot")
     def test_failed_open_in_progress_ends_player_connection(self, mock_release):
-        import gevent
 
         def fail():
             raise RelayUnavailable("nothing opens")
 
         out = list(relay_generator(
-            None, "c1", "chan", self.redis, pending_open=gevent.spawn(fail), now=self.clock
+            None, "c1", "chan", self.redis, pending_open=relay.spawn(fail), now=self.clock
         ))
         self.assertEqual(out, [])
         mock_release.assert_not_called()
@@ -456,7 +481,7 @@ class GeneratorTests(SimpleTestCase):
         import gevent
 
         upstream = self._upstream([chunk(0)])
-        pending = gevent.spawn(lambda: (gevent.sleep(0.1), upstream)[1])
+        pending = relay.spawn(lambda: (gevent.sleep(0.1), upstream)[1])
         body = relay.RelayStream(None, "c1", "chan", self.redis, pending_open=pending)
         iter(body)
         body.close()
@@ -665,11 +690,10 @@ class RelayViewTests(SimpleTestCase):
 
 class RelayOpenWaitTests(SimpleTestCase):
     def _handle(self, target):
-        import gevent
 
         from apps.proxy.live_proxy import views
 
-        pending = gevent.spawn(target)
+        pending = relay.spawn(target)
         with patch.object(views.relay, "spawn_open", return_value=pending), patch.object(
             views, "ProxyServer"
         ) as mock_server, fast_config(RELAY_START_WAIT_SECONDS=0.05):
