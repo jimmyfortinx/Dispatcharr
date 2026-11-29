@@ -535,3 +535,90 @@ class RelayConnectionTrackingTests(SimpleTestCase):
         from apps.m3u import vpn_guard
 
         self.assertIn("relay:client:*", vpn_guard.ACTIVE_CONNECTION_PATTERNS)
+
+
+class RelayStatsTests(SimpleTestCase):
+    def setUp(self):
+        self.redis = FakeRedis()
+        for client_id, connected_at, stream_id, sent in (
+            ("c1", "100.0", "7", "1000000"),
+            ("c2", "160.0", "8", "500000"),
+        ):
+            self.redis.hset(relay.client_key(client_id), mapping={
+                "channel_id": "chan-uuid", "stream_id": stream_id,
+                "m3u_profile_id": "70", "connected_at": connected_at,
+                "ip_address": "10.0.0.2", "user_agent": "Player", "user_id": "5",
+                "bytes": sent,
+            })
+
+    def _stats(self):
+        with patch.object(relay, "relay_profile_id", return_value=3):
+            return relay.relay_channel_stats(self.redis, now=lambda: 200.0)
+
+    def test_one_entry_per_channel_shaped_like_live_stats(self):
+        [entry] = self._stats()
+        self.assertEqual(entry["channel_id"], "chan-uuid")
+        self.assertTrue(entry["relay"])
+        self.assertEqual(entry["stream_profile"], "3")
+        self.assertEqual(entry["client_count"], 2)
+        self.assertEqual(entry["started_at"], 100.0)
+        self.assertEqual(entry["uptime"], 100.0)
+        self.assertEqual(entry["total_bytes"], 1500000)
+        self.assertEqual(entry["avg_bitrate"], "120.00 Kbps")
+        # The newest viewer's stream is shown.
+        self.assertEqual(entry["stream_id"], 8)
+        self.assertEqual(entry["m3u_profile_id"], 70)
+        self.assertEqual([c["client_id"] for c in entry["clients"]], ["c1", "c2"])
+        self.assertEqual(entry["clients"][0]["ip_address"], "10.0.0.2")
+        self.assertEqual(entry["clients"][0]["output_format"], "mpegts")
+
+    def test_relay_viewers_join_a_live_card_of_the_same_channel(self):
+        live = [{"channel_id": "chan-uuid", "client_count": 1, "clients": [{"client_id": "l1"}]}]
+        merged = relay.merge_relay_stats(live, self._stats())
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["client_count"], 3)
+        self.assertEqual([c["client_id"] for c in merged[0]["clients"]], ["l1", "c1", "c2"])
+
+    def test_relay_only_channel_gets_its_own_card(self):
+        merged = relay.merge_relay_stats([{"channel_id": "other"}], self._stats())
+        self.assertEqual([e["channel_id"] for e in merged], ["other", "chan-uuid"])
+
+    def test_stop_channel_asks_every_viewer(self):
+        self.assertEqual(relay.stop_channel_clients(self.redis, "chan-uuid"), 2)
+        self.assertTrue(self.redis.exists(relay.stop_key("c1")))
+        self.assertTrue(self.redis.exists(relay.stop_key("c2")))
+        self.assertEqual(relay.stop_channel_clients(self.redis, "other"), 0)
+
+    def _post(self, view, channel_id, body=None):
+        import json
+        from rest_framework.test import APIRequestFactory, force_authenticate
+
+        request = APIRequestFactory().post(
+            f"/proxy/ts/x/{channel_id}", data=json.dumps(body or {}),
+            content_type="application/json",
+        )
+        force_authenticate(request, user=MagicMock(is_authenticated=True, user_level=10))
+        with patch("apps.accounts.permissions.network_access_allowed", return_value=True):
+            return view(request, channel_id)
+
+    @patch("apps.proxy.live_proxy.views.ChannelService")
+    @patch("apps.proxy.live_proxy.views.ProxyServer")
+    def test_stop_client_view_stops_a_relay_viewer(self, mock_server, mock_service):
+        from apps.proxy.live_proxy.views import stop_client
+
+        mock_server.get_instance.return_value.redis_client = self.redis
+        response = self._post(stop_client, "chan-uuid", {"client_id": "c1"})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(self.redis.exists(relay.stop_key("c1")))
+        mock_service.stop_client.assert_not_called()
+
+    @patch("apps.proxy.live_proxy.views.ChannelService")
+    @patch("apps.proxy.live_proxy.views.ProxyServer")
+    def test_stop_channel_view_stops_relay_viewers(self, mock_server, mock_service):
+        from apps.proxy.live_proxy.views import stop_channel
+
+        mock_server.get_instance.return_value.redis_client = self.redis
+        mock_service.stop_channel.return_value = {"status": "error", "message": "not running"}
+        response = self._post(stop_channel, "chan-uuid")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(self.redis.exists(relay.stop_key("c2")))

@@ -713,6 +713,16 @@ describe('StreamConnectionCard', () => {
       });
     });
 
+    it('disables stream switching for relay viewers', async () => {
+      render(
+        <StreamConnectionCard
+          {...defaultProps({ channel: makeChannel({ relay: true }) })}
+        />
+      );
+      await waitFor(() => screen.getByTestId('select'));
+      expect(screen.getByTestId('select')).toBeDisabled();
+    });
+
     it('shows a blue notification after successful stream switch', async () => {
       vi.mocked(switchStream).mockResolvedValue({});
       render(<StreamConnectionCard {...defaultProps()} />);

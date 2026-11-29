@@ -72,8 +72,157 @@ def dead_stream_key(stream_id):
 
 
 def request_stop(redis_client, client_id):
-    """Ask a relay connection to end (used by user stream limits)."""
+    """Ask a relay connection to end (user stream limits, Stats page)."""
     redis_client.set(stop_key(client_id), "1", ex=STOP_KEY_TTL)
+
+
+def is_relay_client(redis_client, client_id):
+    return bool(client_id) and bool(redis_client.exists(client_key(client_id)))
+
+
+def _text(value):
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
+_STATS_FIELDS = (
+    "channel_id", "stream_id", "m3u_profile_id", "connected_at",
+    "ip_address", "user_agent", "user_id", "bytes",
+)
+
+
+def _relay_clients(redis_client):
+    """(client_id, fields) for every registered relay viewer."""
+    for key in redis_client.scan_iter(match=f"{CLIENT_KEY_PREFIX}*", count=1000):
+        key = _text(key)
+        fields = redis_client.hmget(key, *_STATS_FIELDS)
+        yield key[len(CLIENT_KEY_PREFIX):], dict(zip(_STATS_FIELDS, map(_text, fields)))
+
+
+def stop_channel_clients(redis_client, channel_id):
+    """Ask every relay viewer of a channel to end. Returns how many were asked."""
+    asked = 0
+    for client_id, fields in _relay_clients(redis_client):
+        if fields["channel_id"] == str(channel_id):
+            request_stop(redis_client, client_id)
+            asked += 1
+    return asked
+
+
+def _to_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_float(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+_relay_profile_id = None
+
+
+def relay_profile_id():
+    global _relay_profile_id
+    if _relay_profile_id is None:
+        from core.models import RELAY_PROFILE_NAME, StreamProfile
+
+        _relay_profile_id = (
+            StreamProfile.objects.filter(locked=True, name=RELAY_PROFILE_NAME)
+            .values_list("id", flat=True)
+            .first()
+        )
+    return _relay_profile_id
+
+
+def relay_channel_stats(redis_client, now: Callable[[], float] = time.time):
+    """Stats page entries for relay viewers, one per channel, live-proxy shaped."""
+    groups = {}
+    for client_id, fields in _relay_clients(redis_client):
+        channel_id = fields["channel_id"]
+        if not channel_id:
+            continue
+        groups.setdefault(channel_id, []).append((client_id, fields))
+
+    try:
+        profile_id = relay_profile_id()
+    except Exception as e:
+        logger.debug(f"Relay profile lookup failed: {e}")
+        profile_id = None
+
+    current = now()
+    entries = []
+    for channel_id, members in groups.items():
+        clients = []
+        for client_id, fields in members:
+            client = {
+                "client_id": client_id,
+                "user_agent": fields["user_agent"] or None,
+                "output_format": "mpegts",
+                "output_profile_id": None,
+                "relay": True,
+            }
+            if fields["ip_address"]:
+                client["ip_address"] = fields["ip_address"]
+            connected_at = _to_float(fields["connected_at"])
+            if connected_at:
+                client["connected_at"] = connected_at
+            if fields["user_id"]:
+                client["user_id"] = fields["user_id"]
+            clients.append((client, fields))
+        clients.sort(key=lambda item: item[0].get("connected_at") or 0)
+
+        started_at = clients[0][0].get("connected_at")
+        newest = clients[-1][1]
+        uptime = current - started_at if started_at else 0
+        total_bytes = sum(_to_int(fields["bytes"]) or 0 for _, fields in clients)
+        entry = {
+            "channel_id": channel_id,
+            "state": "active",
+            "url": "",
+            "stream_profile": str(profile_id) if profile_id else "",
+            "owner": None,
+            "buffer_index": 0,
+            "client_count": len(clients),
+            "uptime": uptime,
+            "started_at": started_at,
+            "total_bytes": total_bytes,
+            "clients": [client for client, _ in clients],
+            "relay": True,
+        }
+        for key, value in (
+            ("stream_id", newest["stream_id"]),
+            ("m3u_profile_id", newest["m3u_profile_id"]),
+        ):
+            value = _to_int(value)
+            if value is not None:
+                entry[key] = value
+        if uptime > 0:
+            kbps = total_bytes * 8 / uptime / 1000
+            entry["avg_bitrate_kbps"] = kbps
+            entry["avg_bitrate"] = (
+                f"{kbps / 1000:.2f} Mbps" if kbps > 1000 else f"{kbps:.2f} Kbps"
+            )
+        entries.append(entry)
+    return entries
+
+
+def merge_relay_stats(live_channels, relay_entries):
+    """Add relay entries to the live list; a channel in both gets one card."""
+    by_id = {entry.get("channel_id"): entry for entry in live_channels}
+    for relay_entry in relay_entries:
+        live = by_id.get(relay_entry["channel_id"])
+        if live is None:
+            live_channels.append(relay_entry)
+            continue
+        live["clients"] = list(live.get("clients") or []) + relay_entry["clients"]
+        live["client_count"] = (live.get("client_count") or 0) + relay_entry["client_count"]
+    return live_channels
 
 
 # --- MPEG-TS clock -----------------------------------------------------------
@@ -616,7 +765,10 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
                         redis_client.delete(stop_key(client_id))
                         end_reason = "stopped"
                         break
-                    redis_client.expire(client_key(client_id), CLIENT_KEY_TTL)
+                    pipe = redis_client.pipeline()
+                    pipe.hset(client_key(client_id), mapping={"bytes": str(monitor.bytes)})
+                    pipe.expire(client_key(client_id), CLIENT_KEY_TTL)
+                    pipe.execute()
                 except Exception as e:
                     logger.debug(f"[{client_id}] Relay heartbeat failed: {e}")
     except GeneratorExit:

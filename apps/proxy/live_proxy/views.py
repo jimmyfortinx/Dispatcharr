@@ -1486,9 +1486,21 @@ def stop_channel(request, channel_id):
     try:
         logger.info(f"Request to stop channel {channel_id} received")
 
+        relay_stopped = relay.stop_channel_clients(
+            ProxyServer.get_instance().redis_client, channel_id
+        )
+
         # Use the service layer instead of direct implementation
         result = ChannelService.stop_channel(channel_id)
 
+        if result.get("status") == "error" and relay_stopped:
+            return JsonResponse(
+                {
+                    "message": "Relay stop request sent",
+                    "channel_id": channel_id,
+                    "relay_clients": relay_stopped,
+                }
+            )
         if result.get("status") == "error":
             return JsonResponse(
                 {"error": result.get("message", "Unknown error")}, status=404
@@ -1519,6 +1531,17 @@ def stop_client(request, channel_id):
 
         if not client_id:
             return JsonResponse({"error": "No client_id provided"}, status=400)
+
+        redis_client = ProxyServer.get_instance().redis_client
+        if relay.is_relay_client(redis_client, client_id):
+            relay.request_stop(redis_client, client_id)
+            return JsonResponse(
+                {
+                    "message": "Relay stop request sent",
+                    "channel_id": channel_id,
+                    "client_id": client_id,
+                }
+            )
 
         # Use the service layer instead of direct implementation
         result = ChannelService.stop_client(channel_id, client_id)

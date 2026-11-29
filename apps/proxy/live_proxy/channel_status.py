@@ -621,6 +621,13 @@ def build_live_channel_stats_data(redis_client):
             if cursor == 0:
                 break
 
+        try:
+            from .relay import merge_relay_stats, relay_channel_stats
+
+            merge_relay_stats(all_channels, relay_channel_stats(redis_client))
+        except Exception as e:
+            logger.warning(f"Could not add relay viewers to channel stats: {e}")
+
         return {"channels": all_channels, "count": len(all_channels)}
     except Exception as e:
         logger.error(f"Error building live channel stats: {e}", exc_info=True)

@@ -625,7 +625,13 @@ const StreamConnectionCard = ({
           <Box mt={-10}>
             <Group align="flex-end" gap="xs">
               <Box style={{ flex: 1 }}>
-                <Tooltip label="Switch to another stream source">
+                <Tooltip
+                  label={
+                    channel.relay
+                      ? 'Relay: each viewer has its own provider connection'
+                      : 'Switch to another stream source'
+                  }
+                >
                   <Select
                     size="xs"
                     label="Active Stream"
@@ -637,7 +643,7 @@ const StreamConnectionCard = ({
                       activeStreamId || channel.stream_id?.toString() || null
                     }
                     onChange={handleStreamChange}
-                    disabled={isLoadingStreams}
+                    disabled={isLoadingStreams || Boolean(channel.relay)}
                   />
                 </Tooltip>
               </Box>
