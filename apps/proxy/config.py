@@ -160,6 +160,9 @@ class TSConfig(BaseConfig):
     )
     RELAY_PAUSE_LOG_SECONDS = 3       # Log a pause this long when data comes back on the same connection
     RELAY_STALL_RETRY_WINDOW_SECONDS = 30  # A stall reopens the same stream first; a second stall within this window moves on
+    RELAY_TRIM_REWIND = True          # Drop the part of a reconnect burst the player already got (same stream)
+    RELAY_MAX_REWIND_SECONDS = 60     # A bigger clock gap is another clock: nothing dropped, no rewind counted
+    RELAY_TRIM_MAX_SECONDS = 3        # Stop dropping after this long and pass the rest through
     RELAY_CLOCK_FROZEN_SECONDS = 15   # Bytes arrive but the PCR clock does not move: dead
     RELAY_DEAD_STREAM_TTL = 120       # Seconds a dead stream is tried last on reconnect
     RELAY_START_BUDGET_SECONDS = 20   # Time to find a stream that opens

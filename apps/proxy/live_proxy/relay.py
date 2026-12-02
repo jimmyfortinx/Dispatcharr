@@ -13,6 +13,10 @@ Dispatcharr still watches the bytes on the way:
   first, since a fresh connection often comes back at once; a second stall on it
   within ``RELAY_STALL_RETRY_WINDOW_SECONDS`` makes it dead. A shorter pause
   followed by data on the same connection is logged with its length.
+- a new connection to the same stream starts with a burst from some seconds
+  back: the part before the last clock sent is dropped
+  (``RELAY_TRIM_REWIND``), for at most ``RELAY_TRIM_MAX_SECONDS``, so the
+  picture does not jump back.
 - bytes arrive but the MPEG-TS clock (PCR) stops for ``RELAY_CLOCK_FROZEN_SECONDS``: dead
 - media time grows slower than wall time over ``RELAY_SLOW_WINDOW_SECONDS``: logged only
 
@@ -327,6 +331,105 @@ class TsAligner:
         return buf[:cut]
 
 
+def pcr_gap_seconds(pcr, reference):
+    """Signed seconds from ``reference`` to ``pcr``, across a 33-bit wrap."""
+    half = PCR_WRAP // 2
+    return (((pcr - reference + half) % PCR_WRAP) - half) / PCR_HZ
+
+
+class RewindTrimmer:
+    """Drop what the player already got when the same stream comes back.
+
+    A new provider connection starts with a burst from some seconds back. When
+    it is the same stream on the same clock, the packets before the last clock
+    sent are dropped, so the picture does not jump back. A gap larger than
+    ``max_rewind_seconds`` (either way) means another clock: nothing is dropped.
+    Feed whole TS packets only.
+    """
+
+    # Bytes held while waiting for the first clock of the new connection.
+    MAX_PENDING = 1024 * 1024
+
+    def __init__(self, max_rewind_seconds=60, max_trim_seconds=3,
+                 now: Callable[[], float] = time.monotonic):
+        self.max_rewind_seconds = max_rewind_seconds
+        self.max_trim_seconds = max_trim_seconds
+        self._now = now
+        self._target = None
+        self._started = None
+        self._pending = b""
+        self._seen_clock = False
+        self.result = None  # set once per trim: (kind, seconds, dropped bytes)
+        self._dropped = 0
+        self._rewind = 0.0
+        self._last_gap = 0.0
+
+    @property
+    def active(self):
+        return self._target is not None
+
+    def start(self, target_pcr):
+        self._target = target_pcr
+        self._started = self._now()
+        self._pending = b""
+        self._seen_clock = False
+        self._dropped = 0
+        self._rewind = 0.0
+        self._last_gap = 0.0
+        self.result = None
+
+    def stop(self):
+        """Forget the trim and hand back what was held."""
+        held, self._pending = self._pending, b""
+        self._target = None
+        return held
+
+    def _finish(self, kind, seconds):
+        self.result = (kind, seconds, self._dropped)
+        self._target = None
+
+    def feed(self, data):
+        if self._target is None:
+            return data
+        if self._now() - self._started > self.max_trim_seconds:
+            # The burst is not catching up fast enough: keep the picture moving.
+            held = self.stop()
+            dropped = self._rewind + self._last_gap if self._seen_clock else 0.0
+            self.result = ("timeout", dropped, self._dropped)
+            return held + data
+        for offset in range(0, len(data) - TS_PACKET_SIZE + 1, TS_PACKET_SIZE):
+            pcr = read_pcr(data, offset)
+            if pcr is None:
+                continue
+            gap = pcr_gap_seconds(pcr, self._target)
+            first = not self._seen_clock
+            self._seen_clock = True
+            if first and (gap >= 0 or gap < -self.max_rewind_seconds):
+                # Not behind (or another clock): nothing to drop.
+                held, self._pending = self._pending, b""
+                self._finish("ahead" if 0 <= gap <= self.max_rewind_seconds else "other_clock",
+                             gap)
+                return held + data
+            self._last_gap = gap
+            if first:
+                self._rewind = -gap
+                self._dropped += len(self._pending)
+                self._pending = b""
+            if gap >= 0:
+                self._dropped += offset
+                self._finish("trimmed", self._rewind)
+                return data[offset:]
+        if not self._seen_clock:
+            self._pending += data
+            if len(self._pending) > self.MAX_PENDING:
+                held = self.stop()
+                self.result = ("no_clock", 0.0, 0)
+                return held
+            return b""
+        self._dropped += len(data)
+        return b""
+
+
 class RelayHealthMonitor:
     """Watch a pass-through TS stream. Never changes the bytes.
 
@@ -389,9 +492,7 @@ class RelayHealthMonitor:
 
         if self._last_pcr is None:
             if self._previous_pcr is not None:
-                half = PCR_WRAP // 2
-                offset = ((pcr - self._previous_pcr + half) % PCR_WRAP) - half
-                self.restart_offset = offset / PCR_HZ
+                self.restart_offset = pcr_gap_seconds(pcr, self._previous_pcr)
                 self._previous_pcr = None
             self._reset_clock(pcr, now)
             return None
@@ -411,6 +512,11 @@ class RelayHealthMonitor:
         self._samples_since_advance = 0
         self._track_speed(now)
         return None
+
+    @property
+    def last_pcr(self):
+        """Last clock seen (sampled), or None."""
+        return self._last_pcr
 
     def new_upstream(self, same_stream=False):
         """Forget the clock: the next bytes come from a new provider connection.
@@ -852,6 +958,13 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
         now=now,
     )
     aligner = TsAligner()
+    max_rewind = ConfigHelper.get("RELAY_MAX_REWIND_SECONDS", 60)
+    trimmer = RewindTrimmer(
+        max_rewind_seconds=max_rewind,
+        max_trim_seconds=ConfigHelper.get("RELAY_TRIM_MAX_SECONDS", 3),
+        now=now,
+    )
+    trim_rewind = ConfigHelper.get("RELAY_TRIM_REWIND", True)
     keepalive_every = ConfigHelper.get("RELAY_KEEPALIVE_SECONDS", 1)
     give_up_seconds = ConfigHelper.get("RELAY_GIVE_UP_SECONDS", 60)
     retry_delay = ConfigHelper.get("RELAY_RETRY_DELAY_SECONDS", 2)
@@ -867,7 +980,7 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
         "pauses": 0, "longest_pause": 0.0,
         # (stream id, time) of the last stall that reopened the same stream
         "last_stall": None,
-        "rewinds": 0, "rewind_seconds": 0.0, "longest_rewind": 0.0,
+        "rewinds": 0, "rewind_seconds": 0.0, "longest_rewind": 0.0, "trimmed_seconds": 0.0,
     }
     end_reason = "client_closed"
     reconnects = 0
@@ -953,16 +1066,23 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
                 dead_reason = monitor.feed(chunk, upstream_wait=pause)
                 if monitor.restart_offset is not None:
                     offset, monitor.restart_offset = monitor.restart_offset, None
-                    if offset < 0:
-                        state["rewinds"] += 1
-                        state["rewind_seconds"] += -offset
-                        state["longest_rewind"] = max(state["longest_rewind"], -offset)
-                    logger.info(
-                        f"[{client_id}] Relay stream {upstream.stream_id} restarted "
-                        + (f"{-offset:.1f}s behind the last clock sent (the player sees "
-                           f"that time again)" if offset < 0 else
-                           f"{offset:.1f}s ahead of the last clock sent (that time is skipped)")
-                    )
+                    if abs(offset) > max_rewind:
+                        logger.info(
+                            f"[{client_id}] Relay stream {upstream.stream_id} came back on "
+                            f"another clock ({offset:+.0f}s apart): no rewind to measure"
+                        )
+                    else:
+                        if offset < 0:
+                            state["rewinds"] += 1
+                            state["rewind_seconds"] += -offset
+                            state["longest_rewind"] = max(state["longest_rewind"], -offset)
+                        logger.info(
+                            f"[{client_id}] Relay stream {upstream.stream_id} restarted "
+                            + (f"{-offset:.1f}s behind the last clock sent"
+                               if offset < 0 else
+                               f"{offset:.1f}s ahead of the last clock sent (that time is "
+                               f"skipped)")
+                        )
                 if monitor.slow_event:
                     event, monitor.slow_event = monitor.slow_event, None
                     logger.warning(
@@ -974,6 +1094,30 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
                 if not dead_reason:
                     state["last_data"] = t1
                     out = aligner.feed(chunk)
+                    if trimmer.active:
+                        out = trimmer.feed(out) if aligner.is_ts else trimmer.stop() + out
+                        if trimmer.result:
+                            kind, seconds, dropped = trimmer.result
+                            trimmer.result = None
+                            if kind == "trimmed":
+                                state["trimmed_seconds"] += seconds
+                                logger.info(
+                                    f"[{client_id}] Relay dropped {seconds:.1f}s the player "
+                                    f"already had ({dropped / 1_000_000:.1f} MB) from stream "
+                                    f"{upstream.stream_id}"
+                                )
+                            elif kind == "timeout":
+                                state["trimmed_seconds"] += seconds
+                                logger.info(
+                                    f"[{client_id}] Relay dropped only {seconds:.1f}s the "
+                                    f"player already had from stream {upstream.stream_id}: "
+                                    f"the burst came too slowly, passing the rest through"
+                                )
+                            elif kind == "no_clock":
+                                logger.info(
+                                    f"[{client_id}] Relay found no clock in the new burst of "
+                                    f"stream {upstream.stream_id}; nothing dropped"
+                                )
                     if out:
                         t_yield = now()
                         yield out
@@ -1068,7 +1212,12 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
                 f"{upstream.stream_id} (reconnect {reconnects})"
             )
             _update_registration(redis_client, client_id, upstream)
-            monitor.new_upstream(same_stream=upstream.stream_id == previous.stream_id)
+            same_stream = upstream.stream_id == previous.stream_id
+            last_clock = monitor.last_pcr
+            monitor.new_upstream(same_stream=same_stream)
+            trimmer.stop()
+            if trim_rewind and same_stream and last_clock is not None:
+                trimmer.start(last_clock)
             aligner.new_upstream()
             session_started = now()
             chunks = _chunks(upstream)
@@ -1094,7 +1243,7 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
             f"reconnects {reconnects}, keepalives {state['keepalives']}, "
             f"pauses {state['pauses']} (longest {state['longest_pause']:.1f}s), "
             f"rewinds {state['rewinds']} ({state['rewind_seconds']:.1f}s in all, "
-            f"longest {state['longest_rewind']:.1f}s), "
+            f"longest {state['longest_rewind']:.1f}s, dropped {state['trimmed_seconds']:.1f}s), "
             f"waiting on upstream {monitor.upstream_wait:.1f}s, "
             f"on player {monitor.client_wait:.1f}s"
         )

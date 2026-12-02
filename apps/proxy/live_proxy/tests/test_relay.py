@@ -159,6 +159,67 @@ class PcrParsingTests(SimpleTestCase):
         self.assertEqual(find_first_pcr(b"<html>" + b"x" * 1000), (False, None))
 
 
+def pcr_packets(*seconds):
+    """One TS packet per value, each with that PCR (in seconds)."""
+    return b"".join(ts_packet(int(sec * PCR_HZ)) for sec in seconds)
+
+
+class RewindTrimmerTests(SimpleTestCase):
+    def setUp(self):
+        self.clock = Clock()
+        self.trimmer = relay.RewindTrimmer(max_rewind_seconds=60, max_trim_seconds=3,
+                                           now=self.clock)
+
+    def test_drops_packets_before_the_last_clock_sent(self):
+        self.trimmer.start(100 * PCR_HZ)
+        data = pcr_packets(95, 98, 100, 101)
+        self.assertEqual(self.trimmer.feed(data), pcr_packets(100, 101))
+        kind, seconds, dropped = self.trimmer.result
+        self.assertEqual((kind, seconds, dropped), ("trimmed", 5.0, 2 * 188))
+        self.assertFalse(self.trimmer.active)
+        self.assertEqual(self.trimmer.feed(b"x"), b"x")
+
+    def test_bytes_before_the_first_clock_wait_for_it(self):
+        self.trimmer.start(100 * PCR_HZ)
+        no_clock = ts_packet() * 2
+        self.assertEqual(self.trimmer.feed(no_clock), b"")
+        self.assertEqual(self.trimmer.feed(pcr_packets(97)), b"")
+        self.assertEqual(self.trimmer.feed(pcr_packets(100)), pcr_packets(100))
+        self.assertEqual(self.trimmer.result, ("trimmed", 3.0, 3 * 188))
+
+    def test_a_burst_ahead_is_passed_through(self):
+        self.trimmer.start(100 * PCR_HZ)
+        held = ts_packet()
+        self.assertEqual(self.trimmer.feed(held), b"")
+        self.assertEqual(self.trimmer.feed(pcr_packets(101)), held + pcr_packets(101))
+        self.assertEqual(self.trimmer.result[0], "ahead")
+
+    def test_another_clock_is_passed_through(self):
+        self.trimmer.start(100 * PCR_HZ)
+        data = pcr_packets(5000, 5001)
+        self.assertEqual(self.trimmer.feed(data), data)
+        self.assertEqual(self.trimmer.result[0], "other_clock")
+
+    def test_a_slow_burst_is_passed_through_after_the_limit(self):
+        self.trimmer.start(100 * PCR_HZ)
+        self.assertEqual(self.trimmer.feed(pcr_packets(90)), b"")
+        self.clock.t += 4
+        data = pcr_packets(91)
+        self.assertEqual(self.trimmer.feed(data), data)
+        kind, seconds, _ = self.trimmer.result
+        self.assertEqual((kind, seconds), ("timeout", 0.0))
+        self.assertFalse(self.trimmer.active)
+
+    def test_no_clock_at_all_hands_the_bytes_back(self):
+        self.trimmer.start(100 * PCR_HZ)
+        block = ts_packet() * 1000
+        out = b""
+        for _ in range(7):
+            out += self.trimmer.feed(block)
+        self.assertEqual(out, block * 7)
+        self.assertEqual(self.trimmer.result[0], "no_clock")
+
+
 class HealthMonitorTests(SimpleTestCase):
     def setUp(self):
         self.clock = Clock()
@@ -627,7 +688,37 @@ class GeneratorTests(SimpleTestCase):
 
         text = "\n".join(logs.output)
         self.assertIn("Relay stream 7 restarted 4.0s behind the last clock sent", text)
-        self.assertIn("rewinds 1 (4.0s in all, longest 4.0s)", text)
+        self.assertIn("rewinds 1 (4.0s in all, longest 4.0s", text)
+
+    @patch.object(relay, "release_profile_slot")
+    def test_same_stream_reconnect_drops_what_the_player_already_got(self, _release):
+        first = [chunk(i * PCR_HZ) for i in range(20, 31)]
+        second = [chunk(i * PCR_HZ) for i in range(26, 35)]
+        reopen = self._reopen(self._upstream(second))
+
+        with fast_config(RELAY_TRIM_MAX_SECONDS=100), \
+                self.assertLogs(relay.logger, level="INFO") as logs:
+            out = list(relay_generator(
+                self._upstream(first), "c1", "chan", self.redis, reopen=reopen, now=self.clock,
+            ))
+
+        self.assertEqual(out, first + second[4:])
+        text = "\n".join(logs.output)
+        self.assertIn("Relay dropped 4.0s the player already had", text)
+        self.assertIn("dropped 4.0s)", text)
+
+    @patch.object(relay, "release_profile_slot")
+    def test_other_stream_reconnect_drops_nothing(self, _release):
+        first = [chunk(i * PCR_HZ) for i in range(20, 31)]
+        second = [chunk(i * PCR_HZ) for i in range(26, 29)]
+        reopen = self._reopen(self._upstream(second, stream_id=8, profile_id=80))
+
+        with fast_config(RELAY_TRIM_MAX_SECONDS=100):
+            out = list(relay_generator(
+                self._upstream(first), "c1", "chan", self.redis, reopen=reopen, now=self.clock,
+            ))
+
+        self.assertEqual(out, first + second)
 
     @patch.object(relay, "release_profile_slot")
     def test_provider_close_reconnects_without_ending_player(self, mock_release):
