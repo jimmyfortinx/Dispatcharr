@@ -177,6 +177,35 @@ class HealthMonitorTests(SimpleTestCase):
             result = self.monitor.feed(chunk(pcr)) or result
         return result, pcr
 
+    def test_reconnect_to_the_same_stream_measures_the_rewind(self):
+        _, pcr = self._play(10)
+        self.monitor.new_upstream(same_stream=True)
+        self.clock.t += 1
+        self.monitor.feed(chunk(pcr - 6 * PCR_HZ))
+        self.assertAlmostEqual(self.monitor.restart_offset, -6.0)
+
+    def test_reconnect_ahead_of_the_last_clock_is_positive(self):
+        _, pcr = self._play(10)
+        self.monitor.new_upstream(same_stream=True)
+        self.clock.t += 1
+        self.monitor.feed(chunk(pcr + 3 * PCR_HZ))
+        self.assertAlmostEqual(self.monitor.restart_offset, 3.0)
+
+    def test_rewind_survives_a_clock_wrap(self):
+        self.clock.t += 1
+        self.monitor.feed(chunk(2 * PCR_HZ))
+        self.monitor.new_upstream(same_stream=True)
+        self.clock.t += 1
+        self.monitor.feed(chunk(relay.PCR_WRAP - 2 * PCR_HZ))
+        self.assertAlmostEqual(self.monitor.restart_offset, -4.0)
+
+    def test_another_stream_has_no_rewind(self):
+        _, pcr = self._play(10)
+        self.monitor.new_upstream(same_stream=False)
+        self.clock.t += 1
+        self.monitor.feed(chunk(pcr - 6 * PCR_HZ))
+        self.assertIsNone(self.monitor.restart_offset)
+
     def test_healthy_stream_is_not_dead_nor_slow(self):
         result, _ = self._play(60)
         self.assertIsNone(result)
@@ -584,6 +613,21 @@ class GeneratorTests(SimpleTestCase):
 
         self.assertEqual(reopen.calls[:2], [7, 7])
         self.assertFalse(self.redis.exists(relay.dead_stream_key(7)))
+
+    @patch.object(relay, "release_profile_slot")
+    def test_rewind_after_reconnecting_the_same_stream_is_logged(self, _release):
+        first = [chunk(i * PCR_HZ) for i in range(20, 31)]
+        second = [chunk(i * PCR_HZ) for i in range(26, 29)]
+        reopen = self._reopen(self._upstream(second))
+
+        with self.assertLogs(relay.logger, level="INFO") as logs:
+            list(relay_generator(
+                self._upstream(first), "c1", "chan", self.redis, reopen=reopen, now=self.clock,
+            ))
+
+        text = "\n".join(logs.output)
+        self.assertIn("Relay stream 7 restarted 4.0s behind the last clock sent", text)
+        self.assertIn("rewinds 1 (4.0s in all, longest 4.0s)", text)
 
     @patch.object(relay, "release_profile_slot")
     def test_provider_close_reconnects_without_ending_player(self, mock_release):

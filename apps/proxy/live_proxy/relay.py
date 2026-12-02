@@ -356,6 +356,10 @@ class RelayHealthMonitor:
         self.media_seconds = 0.0
         self.discontinuities = 0
         self.slow_event = None
+        # Seconds the new connection of the same stream started from the last
+        # clock seen (negative: it replays time already sent). Set once per reconnect.
+        self.restart_offset = None
+        self._previous_pcr = None
 
         self._last_sample = None
         self._last_pcr = None
@@ -384,6 +388,11 @@ class RelayHealthMonitor:
             return self._check_frozen(now)
 
         if self._last_pcr is None:
+            if self._previous_pcr is not None:
+                half = PCR_WRAP // 2
+                offset = ((pcr - self._previous_pcr + half) % PCR_WRAP) - half
+                self.restart_offset = offset / PCR_HZ
+                self._previous_pcr = None
             self._reset_clock(pcr, now)
             return None
 
@@ -403,8 +412,14 @@ class RelayHealthMonitor:
         self._track_speed(now)
         return None
 
-    def new_upstream(self):
-        """Forget the clock: the next bytes come from a new provider connection."""
+    def new_upstream(self, same_stream=False):
+        """Forget the clock: the next bytes come from a new provider connection.
+
+        With ``same_stream`` the provider's clock carries on, so the first clock
+        of the new connection shows how far back (or ahead) it starts.
+        """
+        self._previous_pcr = self._last_pcr if same_stream else None
+        self.restart_offset = None
         self._last_sample = None
         self._last_pcr = None
         self._last_advance = None
@@ -852,6 +867,7 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
         "pauses": 0, "longest_pause": 0.0,
         # (stream id, time) of the last stall that reopened the same stream
         "last_stall": None,
+        "rewinds": 0, "rewind_seconds": 0.0, "longest_rewind": 0.0,
     }
     end_reason = "client_closed"
     reconnects = 0
@@ -935,6 +951,18 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
                         f"(limit {upstream.no_data_seconds:g}s)"
                     )
                 dead_reason = monitor.feed(chunk, upstream_wait=pause)
+                if monitor.restart_offset is not None:
+                    offset, monitor.restart_offset = monitor.restart_offset, None
+                    if offset < 0:
+                        state["rewinds"] += 1
+                        state["rewind_seconds"] += -offset
+                        state["longest_rewind"] = max(state["longest_rewind"], -offset)
+                    logger.info(
+                        f"[{client_id}] Relay stream {upstream.stream_id} restarted "
+                        + (f"{-offset:.1f}s behind the last clock sent (the player sees "
+                           f"that time again)" if offset < 0 else
+                           f"{offset:.1f}s ahead of the last clock sent (that time is skipped)")
+                    )
                 if monitor.slow_event:
                     event, monitor.slow_event = monitor.slow_event, None
                     logger.warning(
@@ -1040,7 +1068,7 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
                 f"{upstream.stream_id} (reconnect {reconnects})"
             )
             _update_registration(redis_client, client_id, upstream)
-            monitor.new_upstream()
+            monitor.new_upstream(same_stream=upstream.stream_id == previous.stream_id)
             aligner.new_upstream()
             session_started = now()
             chunks = _chunks(upstream)
@@ -1065,6 +1093,8 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
             f"media {monitor.media_seconds:.0f}s, discontinuities {monitor.discontinuities}, "
             f"reconnects {reconnects}, keepalives {state['keepalives']}, "
             f"pauses {state['pauses']} (longest {state['longest_pause']:.1f}s), "
+            f"rewinds {state['rewinds']} ({state['rewind_seconds']:.1f}s in all, "
+            f"longest {state['longest_rewind']:.1f}s), "
             f"waiting on upstream {monitor.upstream_wait:.1f}s, "
             f"on player {monitor.client_wait:.1f}s"
         )
