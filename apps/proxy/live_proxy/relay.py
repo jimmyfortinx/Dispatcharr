@@ -8,7 +8,9 @@ User-Agent, like a Redirect player's own request would.
 
 Dispatcharr still watches the bytes on the way:
 
-- no byte from upstream for ``RELAY_NO_DATA_SECONDS``: dead
+- no byte from upstream for ``RELAY_NO_DATA_SECONDS`` (or the account's value in
+  ``RELAY_NO_DATA_SECONDS_BY_ACCOUNT``): dead. A shorter pause followed by data on
+  the same connection is logged with its length.
 - bytes arrive but the MPEG-TS clock (PCR) stops for ``RELAY_CLOCK_FROZEN_SECONDS``: dead
 - media time grows slower than wall time over ``RELAY_SLOW_WINDOW_SECONDS``: logged only
 
@@ -464,6 +466,7 @@ class RelayUpstream:
     response: requests.Response
     session: requests.Session
     content_type: str
+    no_data_seconds: float = 5
 
 
 class RelayFallbackToProxy(Exception):
@@ -545,7 +548,15 @@ def _is_hls(url, content_type):
     return path.endswith(".m3u8") or any(t in content_type for t in HLS_CONTENT_TYPES)
 
 
-def _open_upstream(url, headers):
+def no_data_seconds_for(account_id):
+    """Seconds without a byte before an upstream of this M3U account counts as dead."""
+    by_account = ConfigHelper.get("RELAY_NO_DATA_SECONDS_BY_ACCOUNT", {}) or {}
+    if account_id in by_account:
+        return by_account[account_id]
+    return ConfigHelper.get("RELAY_NO_DATA_SECONDS", 5)
+
+
+def _open_upstream(url, headers, no_data_seconds):
     session = requests.Session()
     adapter = HTTPAdapter(max_retries=0, pool_connections=1, pool_maxsize=1)
     session.mount("http://", adapter)
@@ -555,10 +566,7 @@ def _open_upstream(url, headers):
             url,
             headers=headers,
             stream=True,
-            timeout=(
-                ConfigHelper.get("RELAY_CONNECT_TIMEOUT", 5),
-                ConfigHelper.get("RELAY_NO_DATA_SECONDS", 10),
-            ),
+            timeout=(ConfigHelper.get("RELAY_CONNECT_TIMEOUT", 5), no_data_seconds),
         )
     except Exception:
         session.close()
@@ -614,12 +622,13 @@ def open_relay_upstream(channel, client_id, redis_client, allowed_m3u_profiles=N
         session = None
         attempt_started = now()
         link_seconds = 0.0
+        no_data_seconds = no_data_seconds_for(profile.m3u_account_id)
         try:
             url, headers = _resolve_url(
                 stream, profile, player_user_agent, stalker_client_cache
             )
             link_seconds = now() - attempt_started
-            session, response = _open_upstream(url, headers)
+            session, response = _open_upstream(url, headers, no_data_seconds)
             if response.status_code != 200:
                 status = response.status_code
                 response.close()
@@ -654,7 +663,8 @@ def open_relay_upstream(channel, client_id, redis_client, allowed_m3u_profiles=N
         logger.info(
             f"[{client_id}] Relay opened stream {stream.id} (profile {profile.id}) "
             f"for channel {channel.uuid} in {total:.1f}s "
-            f"(link {link_seconds:.1f}s, connect {total - link_seconds:.1f}s)"
+            f"(link {link_seconds:.1f}s, connect {total - link_seconds:.1f}s, "
+            f"no-data limit {no_data_seconds:g}s)"
         )
         return RelayUpstream(
             stream_id=stream.id,
@@ -663,6 +673,7 @@ def open_relay_upstream(channel, client_id, redis_client, allowed_m3u_profiles=N
             response=response,
             session=session,
             content_type=content_type,
+            no_data_seconds=no_data_seconds,
         )
 
     if capacity_full and last_error is None:
@@ -830,9 +841,13 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
     short_session_seconds = ConfigHelper.get("RELAY_SHORT_SESSION_SECONDS", 10)
     max_short_sessions = ConfigHelper.get("RELAY_MAX_SHORT_SESSIONS", 3)
     dead_ttl = ConfigHelper.get("RELAY_DEAD_STREAM_TTL", 120)
+    pause_log_seconds = ConfigHelper.get("RELAY_PAUSE_LOG_SECONDS", 3)
 
     started = now()
-    state = {"last_data": started, "last_heartbeat": started, "keepalives": 0}
+    state = {
+        "last_data": started, "last_heartbeat": started, "keepalives": 0,
+        "pauses": 0, "longest_pause": 0.0,
+    }
     end_reason = "client_closed"
     reconnects = 0
     short_sessions = 0
@@ -894,7 +909,7 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
                 chunk = yield from wait_for(pending)
             except requests.exceptions.RequestException as e:
                 if is_read_timeout(e):
-                    # The read timeout is RELAY_NO_DATA_SECONDS.
+                    # The read timeout is the upstream's no_data_seconds.
                     dead_reason = DEAD_NO_DATA
                 else:
                     upstream_end = f"upstream_error ({type(e).__name__})"
@@ -904,7 +919,17 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
                 upstream_end = "upstream_closed"
             elif chunk:
                 t1 = now()
-                dead_reason = monitor.feed(chunk, upstream_wait=t1 - t0)
+                pause = t1 - t0
+                if pause >= pause_log_seconds:
+                    # Data came back on the same connection: measure the pause.
+                    state["pauses"] += 1
+                    state["longest_pause"] = max(state["longest_pause"], pause)
+                    logger.info(
+                        f"[{client_id}] Relay stream {upstream.stream_id} resumed on the "
+                        f"same connection after {pause:.1f}s without data "
+                        f"(limit {upstream.no_data_seconds:g}s)"
+                    )
+                dead_reason = monitor.feed(chunk, upstream_wait=pause)
                 if monitor.slow_event:
                     event, monitor.slow_event = monitor.slow_event, None
                     logger.warning(
@@ -935,7 +960,8 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
                 mark_dead(redis_client, previous.stream_id, dead_reason, client_id)
                 logger.warning(
                     f"[{client_id}] Relay stream {previous.stream_id} looks dead "
-                    f"({dead_reason}) after {session_length:.0f}s on channel {channel_id}; "
+                    f"({dead_reason}) after {session_length:.0f}s on channel {channel_id} "
+                    f"(no-data limit {previous.no_data_seconds:g}s); "
                     f"reconnecting, player kept (stream tried last for {dead_ttl}s)"
                 )
                 reason = dead_reason
@@ -1012,6 +1038,7 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
             f"{duration:.0f}s, {monitor.bytes / 1_000_000:.1f} MB, "
             f"media {monitor.media_seconds:.0f}s, discontinuities {monitor.discontinuities}, "
             f"reconnects {reconnects}, keepalives {state['keepalives']}, "
+            f"pauses {state['pauses']} (longest {state['longest_pause']:.1f}s), "
             f"waiting on upstream {monitor.upstream_wait:.1f}s, "
             f"on player {monitor.client_wait:.1f}s"
         )

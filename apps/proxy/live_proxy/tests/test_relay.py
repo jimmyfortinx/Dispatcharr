@@ -231,6 +231,7 @@ def make_profile(pid, account_id=1, is_default=True):
         id=pid,
         is_default=is_default,
         m3u_account=SimpleNamespace(id=account_id),
+        m3u_account_id=account_id,
         search_pattern="",
         replace_pattern="",
     )
@@ -316,6 +317,29 @@ class SelectionTests(SimpleTestCase):
             self.p1.m3u_account = MagicMock(account_type="XC")
             open_relay_upstream(self.channel, "c1", self.redis, stalker_client_cache=cache)
         self.assertIs(mock_context.call_args.kwargs["stalker_client_cache"], cache)
+
+    @patch.object(relay, "release_profile_slot")
+    @patch.object(relay, "reserve_profile_slot", return_value=(True, 1, None))
+    @patch.object(relay, "_resolve_url", return_value=("http://provider/live/1.ts", {}))
+    @patch.object(relay, "_open_upstream")
+    def test_account_no_data_limit_sets_the_read_timeout(self, mock_open, *_):
+        mock_open.return_value = (MagicMock(), ok_response())
+        with fast_config(RELAY_NO_DATA_SECONDS=5, RELAY_NO_DATA_SECONDS_BY_ACCOUNT={1: 15.0}):
+            upstream = open_relay_upstream(self.channel, "c1", self.redis)
+        self.assertEqual(mock_open.call_args.args[2], 15.0)
+        self.assertEqual(upstream.no_data_seconds, 15.0)
+
+    def test_no_data_limit_defaults_for_other_accounts(self):
+        with fast_config(RELAY_NO_DATA_SECONDS=5, RELAY_NO_DATA_SECONDS_BY_ACCOUNT={1: 15.0}):
+            self.assertEqual(relay.no_data_seconds_for(2), 5)
+            self.assertEqual(relay.no_data_seconds_for(1), 15.0)
+
+    def test_no_data_limit_env_parsing(self):
+        from apps.proxy.config import _seconds_by_id
+
+        self.assertEqual(_seconds_by_id("63:15, 71:5"), {63: 15.0, 71: 5.0})
+        self.assertEqual(_seconds_by_id("bad,63:x,:4,7:2.5"), {7: 2.5})
+        self.assertEqual(_seconds_by_id(None), {})
 
     def test_greenlet_failures_are_handed_to_the_waiter(self):
         def fail():
@@ -439,6 +463,28 @@ class GeneratorTests(SimpleTestCase):
             stream_id=7, profile_id=70, url="http://provider/x.ts",
             response=response, session=MagicMock(), content_type="video/mp2t",
         )
+
+    @patch.object(relay, "release_profile_slot")
+    def test_pause_that_ends_on_the_same_connection_is_logged(self, _release):
+        response = MagicMock()
+
+        def iter_content(chunk_size):
+            self.clock.t += 1
+            yield chunk(0)
+            self.clock.t += 12  # the provider pauses, then sends again
+            yield chunk(1)
+
+        response.iter_content.side_effect = iter_content
+        upstream = relay.RelayUpstream(
+            stream_id=7, profile_id=70, url="http://provider/x.ts", response=response,
+            session=MagicMock(), content_type="video/mp2t", no_data_seconds=15,
+        )
+        with self.assertLogs(relay.logger, level="INFO") as logs:
+            out = list(relay_generator(upstream, "c1", "chan", self.redis, now=self.clock))
+        self.assertEqual(b"".join(out), chunk(0) + chunk(1))
+        text = "\n".join(logs.output)
+        self.assertIn("resumed on the same connection after 12.0s without data (limit 15s)", text)
+        self.assertIn("pauses 1 (longest 12.0s)", text)
 
     @patch.object(relay, "release_profile_slot")
     def test_null_packets_keep_player_while_upstream_is_slow(self, _release):

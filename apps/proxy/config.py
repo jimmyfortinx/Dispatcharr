@@ -1,6 +1,19 @@
 """Shared configuration between proxy types"""
+import os
 import time
 from django.db import connection
+
+def _seconds_by_id(value):
+    """Parse ``"63:15,71:5"`` into ``{63: 15.0, 71: 5.0}``; bad entries are skipped."""
+    result = {}
+    for item in (value or "").split(","):
+        key, _, seconds = item.partition(":")
+        try:
+            result[int(key.strip())] = float(seconds)
+        except ValueError:
+            continue
+    return result
+
 
 class BaseConfig:
     DEFAULT_USER_AGENT = 'VLC/3.0.20 LibVLC/3.0.20' # Will only be used if connection to settings fail
@@ -140,6 +153,12 @@ class TSConfig(BaseConfig):
     # through as received. Dispatcharr only watches the bytes.
     RELAY_CONNECT_TIMEOUT = 5         # Seconds to open the upstream connection
     RELAY_NO_DATA_SECONDS = 5         # No byte from upstream for this long: dead
+    # Per M3U account override of RELAY_NO_DATA_SECONDS, for providers that pause
+    # then send a burst. Env: RELAY_NO_DATA_SECONDS_BY_ACCOUNT="<account id>:<seconds>,..."
+    RELAY_NO_DATA_SECONDS_BY_ACCOUNT = _seconds_by_id(
+        os.environ.get("RELAY_NO_DATA_SECONDS_BY_ACCOUNT")
+    )
+    RELAY_PAUSE_LOG_SECONDS = 3       # Log a pause this long when data comes back on the same connection
     RELAY_CLOCK_FROZEN_SECONDS = 15   # Bytes arrive but the PCR clock does not move: dead
     RELAY_DEAD_STREAM_TTL = 120       # Seconds a dead stream is tried last on reconnect
     RELAY_START_BUDGET_SECONDS = 20   # Time to find a stream that opens
