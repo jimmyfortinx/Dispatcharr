@@ -6,6 +6,7 @@ from unittest.mock import ANY, MagicMock, patch
 
 import requests
 from django.test import RequestFactory, SimpleTestCase
+from urllib3.exceptions import ReadTimeoutError
 
 from apps.channels.models import Channel
 from apps.proxy.live_proxy import relay
@@ -537,11 +538,9 @@ class GeneratorTests(SimpleTestCase):
         mock_release.assert_called_once_with(70, self.redis)
 
     @patch.object(relay, "release_profile_slot")
-    def test_dead_stream_reconnects_and_keeps_player(self, _release):
-        from urllib3.exceptions import ReadTimeoutError
-
+    def test_first_stall_reopens_the_same_stream(self, _release):
         timeout = requests.exceptions.ConnectionError(ReadTimeoutError(None, None, "timed out"))
-        reopened = self._upstream([chunk(50 * PCR_HZ)], stream_id=8, profile_id=80)
+        reopened = self._upstream([chunk(50 * PCR_HZ)])
         reopen = self._reopen(reopened)
 
         out = list(relay_generator(
@@ -550,8 +549,41 @@ class GeneratorTests(SimpleTestCase):
         ))
 
         self.assertEqual(out, [chunk(0), chunk(50 * PCR_HZ)])
-        self.assertEqual(reopen.calls[0], None)
+        self.assertEqual(reopen.calls[0], 7)
+        self.assertFalse(self.redis.exists(relay.dead_stream_key(7)))
+
+    @patch.object(relay, "release_profile_slot")
+    def test_second_stall_soon_after_moves_to_the_next_stream(self, _release):
+        timeout = requests.exceptions.ConnectionError(ReadTimeoutError(None, None, "timed out"))
+        again = self._upstream([chunk(10 * PCR_HZ), timeout])
+        other = self._upstream([chunk(50 * PCR_HZ)], stream_id=8, profile_id=80)
+        reopen = self._reopen(again, other)
+
+        out = list(relay_generator(
+            self._upstream([chunk(0), timeout]), "c1", "chan", self.redis,
+            reopen=reopen, now=self.clock,
+        ))
+
+        self.assertEqual(out, [chunk(0), chunk(10 * PCR_HZ), chunk(50 * PCR_HZ)])
+        self.assertEqual(reopen.calls[:2], [7, None])
         self.assertEqual(self.redis.get(relay.dead_stream_key(7)), relay.DEAD_NO_DATA)
+
+    @patch.object(relay, "release_profile_slot")
+    def test_stall_long_after_the_last_one_reopens_the_same_stream_again(self, _release):
+        timeout = requests.exceptions.ConnectionError(ReadTimeoutError(None, None, "timed out"))
+        long_run = [chunk(i * PCR_HZ) for i in range(1, 40)] + [timeout]
+        again = self._upstream(long_run)
+        last = self._upstream([chunk(50 * PCR_HZ)])
+        reopen = self._reopen(again, last)
+
+        with fast_config(RELAY_STALL_RETRY_WINDOW_SECONDS=30):
+            list(relay_generator(
+                self._upstream([chunk(0), timeout]), "c1", "chan", self.redis,
+                reopen=reopen, now=self.clock,
+            ))
+
+        self.assertEqual(reopen.calls[:2], [7, 7])
+        self.assertFalse(self.redis.exists(relay.dead_stream_key(7)))
 
     @patch.object(relay, "release_profile_slot")
     def test_provider_close_reconnects_without_ending_player(self, mock_release):

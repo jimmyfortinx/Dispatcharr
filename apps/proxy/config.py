@@ -159,6 +159,7 @@ class TSConfig(BaseConfig):
         os.environ.get("RELAY_NO_DATA_SECONDS_BY_ACCOUNT")
     )
     RELAY_PAUSE_LOG_SECONDS = 3       # Log a pause this long when data comes back on the same connection
+    RELAY_STALL_RETRY_WINDOW_SECONDS = 30  # A stall reopens the same stream first; a second stall within this window moves on
     RELAY_CLOCK_FROZEN_SECONDS = 15   # Bytes arrive but the PCR clock does not move: dead
     RELAY_DEAD_STREAM_TTL = 120       # Seconds a dead stream is tried last on reconnect
     RELAY_START_BUDGET_SECONDS = 20   # Time to find a stream that opens

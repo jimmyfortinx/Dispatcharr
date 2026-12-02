@@ -9,8 +9,10 @@ User-Agent, like a Redirect player's own request would.
 Dispatcharr still watches the bytes on the way:
 
 - no byte from upstream for ``RELAY_NO_DATA_SECONDS`` (or the account's value in
-  ``RELAY_NO_DATA_SECONDS_BY_ACCOUNT``): dead. A shorter pause followed by data on
-  the same connection is logged with its length.
+  ``RELAY_NO_DATA_SECONDS_BY_ACCOUNT``): a stall. The same stream is reopened
+  first, since a fresh connection often comes back at once; a second stall on it
+  within ``RELAY_STALL_RETRY_WINDOW_SECONDS`` makes it dead. A shorter pause
+  followed by data on the same connection is logged with its length.
 - bytes arrive but the MPEG-TS clock (PCR) stops for ``RELAY_CLOCK_FROZEN_SECONDS``: dead
 - media time grows slower than wall time over ``RELAY_SLOW_WINDOW_SECONDS``: logged only
 
@@ -842,11 +844,14 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
     max_short_sessions = ConfigHelper.get("RELAY_MAX_SHORT_SESSIONS", 3)
     dead_ttl = ConfigHelper.get("RELAY_DEAD_STREAM_TTL", 120)
     pause_log_seconds = ConfigHelper.get("RELAY_PAUSE_LOG_SECONDS", 3)
+    stall_window = ConfigHelper.get("RELAY_STALL_RETRY_WINDOW_SECONDS", 30)
 
     started = now()
     state = {
         "last_data": started, "last_heartbeat": started, "keepalives": 0,
         "pauses": 0, "longest_pause": 0.0,
+        # (stream id, time) of the last stall that reopened the same stream
+        "last_stall": None,
     }
     end_reason = "client_closed"
     reconnects = 0
@@ -956,7 +961,28 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
             previous = upstream
             session_length = t0 - session_started
             prefer = previous.stream_id
-            if dead_reason:
+            stall_at = now()
+            last_stall = state["last_stall"]
+            retry_same = (
+                dead_reason == DEAD_NO_DATA
+                and reopen is not None
+                and not (
+                    last_stall is not None
+                    and last_stall[0] == previous.stream_id
+                    and stall_at - last_stall[1] < stall_window
+                )
+            )
+            if retry_same:
+                state["last_stall"] = (previous.stream_id, stall_at)
+                logger.warning(
+                    f"[{client_id}] Relay stream {previous.stream_id} stalled (no data for "
+                    f"{previous.no_data_seconds:g}s) after {session_length:.0f}s on channel "
+                    f"{channel_id}; reopening the same stream first, player kept"
+                )
+                reason = dead_reason
+                short_sessions = 0
+            elif dead_reason:
+                state["last_stall"] = None
                 mark_dead(redis_client, previous.stream_id, dead_reason, client_id)
                 logger.warning(
                     f"[{client_id}] Relay stream {previous.stream_id} looks dead "
