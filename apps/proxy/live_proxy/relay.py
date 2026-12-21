@@ -1,7 +1,7 @@
-"""Relay profile: one upstream connection per viewer, passed through as received.
+"""Relay profile: one upstream connection per viewer, without transcoding.
 
 Dispatcharr opens the provider connection itself, so the bytes leave through
-its network (and its VPN), then hands them to the player unchanged. There is no
+its network (and its VPN), then hands them to the player. There is no
 shared buffer and no pacing: the player sees the provider's own burst and does
 its own buffering, like in Redirect mode. The request carries the player's
 User-Agent, like a Redirect player's own request would.
@@ -17,6 +17,8 @@ Dispatcharr still watches the bytes on the way:
   back: the part before the last clock sent is dropped
   (``RELAY_TRIM_REWIND``), for at most ``RELAY_TRIM_MAX_SECONDS``, so the
   picture does not jump back.
+- when the source changes clocks, Relay shifts the outgoing PCR, PTS and DTS
+  together so the player's timeline continues across the reconnect.
 - bytes arrive but the MPEG-TS clock (PCR) stops for ``RELAY_CLOCK_FROZEN_SECONDS``: dead
 - media time grows slower than wall time over ``RELAY_SLOW_WINDOW_SECONDS``: logged only
 
@@ -29,7 +31,7 @@ next stream is opened. A stream that keeps closing after short sessions is
 treated as dead. The player's connection only ends when the player leaves, when
 it is stopped, or after ``RELAY_GIVE_UP_SECONDS`` without any data.
 
-Data is cut on TS packet boundaries (bytes unchanged) so null packets can go
+Data is cut on TS packet boundaries so null packets can go
 between two packets without breaking the stream.
 """
 
@@ -307,8 +309,7 @@ class TsAligner:
 
     def new_upstream(self):
         self._rest = b""
-        if self.is_ts:
-            self.is_ts = None
+        self.is_ts = None
 
     def feed(self, data):
         if self.is_ts is False:
@@ -335,6 +336,211 @@ def pcr_gap_seconds(pcr, reference):
     """Signed seconds from ``reference`` to ``pcr``, across a 33-bit wrap."""
     half = PCR_WRAP // 2
     return (((pcr - reference + half) % PCR_WRAP) - half) / PCR_HZ
+
+
+def _shift_pes_timestamps(header, offset):
+    """Shift timestamps in place. Return (header complete, shifted PTS)."""
+    if not b"\x00\x00\x01".startswith(header[:3]):
+        return True, None
+    if len(header) < 9:
+        return False, None
+    if header[3] in (
+        0xBC, 0xBE, 0xBF, 0xF0, 0xF1, 0xF2, 0xF8, 0xFF,
+    ) or header[6] & 0xC0 != 0x80:
+        return True, None
+    flags = header[7] >> 6
+    fields = {2: ((9, 2),), 3: ((9, 3), (14, 1))}.get(flags)
+    if not fields or header[8] < 5 * len(fields):
+        return True, None
+    if len(header) < 9 + 5 * len(fields):
+        return False, None
+    for start, prefix in fields:
+        a, b, c, d, e = header[start:start + 5]
+        if a >> 4 != prefix or not (a & c & e & 1):
+            return True, None
+    pts = None
+    for start, prefix in fields:
+        a, b, c, d, e = header[start:start + 5]
+        timestamp = ((a & 0x0E) << 29) | (b << 22) | ((c & 0xFE) << 14) | (d << 7) | (e >> 1)
+        shifted = (timestamp + offset) % PCR_WRAP
+        if pts is None:
+            pts = shifted
+        header[start:start + 5] = bytes((
+            (prefix << 4) | ((shifted >> 29) & 0x0E) | 1,
+            (shifted >> 22) & 0xFF,
+            ((shifted >> 14) & 0xFE) | 1,
+            (shifted >> 7) & 0xFF,
+            ((shifted << 1) & 0xFE) | 1,
+        ))
+    return True, pts
+
+
+class RelayOutputClock:
+    """Keep the player's clock continuous across sources, after rewind trimming.
+
+    The raw PCR stays available for comparison on the next reconnect. The
+    output offset is shared by all audio and video timestamps of this source.
+    """
+
+    MAX_CLOCK_PROBE = 1024 * 1024
+    MAX_SPLIT_HEADER_BUFFER = 64 * 1024
+    PES_HEADER_BYTES = 19
+
+    def __init__(self, max_rewind_seconds):
+        self.max_rewind_seconds = max_rewind_seconds
+        self.last_raw_pcr = None
+        self._last_output_pcr = None
+        self._latest_pts = None
+        self._needs_anchor = False
+        self._reference = None
+        self._same_stream = False
+        self.offset = 0
+        self._probe = bytearray()
+        self._packets = bytearray()
+        self._split_headers = {}
+        self._counters = {}
+        self._counter_offsets = {}
+        self._join_counters = False
+
+    def new_upstream(self, same_stream):
+        self._reference, self.last_raw_pcr = self.last_raw_pcr, None
+        self._same_stream = same_stream
+        self._needs_anchor = self._last_output_pcr is not None
+        self._counter_offsets.clear()
+
+    def finish(self):
+        """Release bytes still held if the source ends before a header completes."""
+        output = bytes(self._probe or self._packets)
+        self._probe.clear()
+        self._packets.clear()
+        self._split_headers.clear()
+        return output
+
+    def feed(self, data):
+        if self._needs_anchor:
+            pcr = next((pcr for start in range(0, len(data), TS_PACKET_SIZE)
+                        if (pcr := read_pcr(data, start)) is not None), None)
+            if pcr is None:
+                self._probe.extend(data)
+                if len(self._probe) < self.MAX_CLOCK_PROBE:
+                    return b""
+                self._needs_anchor = False
+                self.offset = 0
+                self._latest_pts = None
+                self._join_counters = False
+                self._counters.clear()
+                return self.finish()
+            self._needs_anchor = False
+            if not (
+                self._same_stream and self._reference is not None
+                and abs(pcr_gap_seconds(pcr, self._reference)) <= self.max_rewind_seconds
+            ):
+                anchor = self._last_output_pcr
+                if self._latest_pts is not None:
+                    lead = pcr_gap_seconds(self._latest_pts, anchor)
+                    if 0 < lead <= PCR_MAX_STEP_SECONDS:
+                        # The previous source can still have frames queued after its last PCR.
+                        anchor = self._latest_pts
+                self.offset = (anchor + 1 - pcr) % PCR_WRAP
+                self._latest_pts = None
+                self._join_counters = True
+            if self._probe:
+                data = bytes(self._probe) + data
+                self._probe.clear()
+
+        return self._shift_packets(data)
+
+    def _shift_packets(self, data):
+        packets = self._packets
+        start = len(packets)
+        packets.extend(data)
+        for packet in range(start, len(packets), TS_PACKET_SIZE):
+            if packets[packet] != TS_SYNC_BYTE:
+                self._split_headers.clear()
+                continue
+            pcr = read_pcr(packets, packet)
+            if pcr is not None:
+                shifted = (pcr + self.offset) % PCR_WRAP
+                self.last_raw_pcr, self._last_output_pcr = pcr, shifted
+                if self.offset:
+                    packets[packet + 6:packet + 10] = (shifted >> 1).to_bytes(4, "big")
+                    packets[packet + 10] = ((shifted & 1) << 7) | (packets[packet + 10] & 0x7F)
+            pid = ((packets[packet + 1] & 0x1F) << 8) | packets[packet + 2]
+            if pid == 0x1FFF:
+                continue
+            flags = packets[packet + 3]
+            if flags & 0x10:
+                self._shift_payload(packet, pid)
+            self._join_packet_counter(packet, pid, flags)
+        if self._split_headers:
+            first = min(positions[0] for _, positions in self._split_headers.values())
+            keep_from = first - first % TS_PACKET_SIZE
+            if len(packets) - keep_from < self.MAX_SPLIT_HEADER_BUFFER:
+                output = bytes(packets[:keep_from])
+                del packets[:keep_from]
+                for _, positions in self._split_headers.values():
+                    positions[:] = [position - keep_from for position in positions]
+                return output
+        return self.finish()
+
+    def _join_packet_counter(self, packet, pid, flags):
+        """Offset each PID's counter once per source, keeping gaps in that source visible."""
+        incoming = flags & 0x0F
+        if self._join_counters:
+            if pid not in self._counter_offsets:
+                last = self._counters.get(pid)
+                self._counter_offsets[pid] = 0 if last is None else (
+                    last + bool(flags & 0x10) - incoming
+                ) % 16
+            incoming = (incoming + self._counter_offsets[pid]) % 16
+            self._packets[packet + 3] = (flags & 0xF0) | incoming
+        self._counters[pid] = incoming
+
+    def _shift_payload(self, packet, pid):
+        packets = self._packets
+        starts_payload = packets[packet + 1] & 0x40
+        flags = packets[packet + 3]
+        pending = self._split_headers.pop(pid, None)
+        if packets[packet + 1] & 0x80 or flags & 0xC0:
+            return
+        start = packet + 4
+        end = packet + TS_PACKET_SIZE
+        if flags & 0x20:
+            start += 1 + packets[start]
+        if start >= end:
+            return
+        counter = flags & 0x0F
+        if starts_payload:
+            if not b"\x00\x00\x01".startswith(packets[start:min(start + 3, end)]):
+                return
+            if end - start >= self.PES_HEADER_BYTES:
+                header = packets[start:start + self.PES_HEADER_BYTES]
+                _, pts = _shift_pes_timestamps(header, self.offset)
+                self._record_pts(pts)
+                if pts is not None and self.offset:
+                    packets[start:start + self.PES_HEADER_BYTES] = header
+                return
+            positions = []
+        elif pending is not None and counter == (pending[0] + 1) % 16:
+            positions = pending[1]
+        else:
+            return
+        positions.extend(range(start, min(end, start + self.PES_HEADER_BYTES - len(positions))))
+        header = bytearray(packets[position] for position in positions)
+        complete, pts = _shift_pes_timestamps(header, self.offset)
+        if not complete:
+            self._split_headers[pid] = counter, positions
+            return
+        self._record_pts(pts)
+        if pts is not None and self.offset:
+            for position, value in zip(positions, header):
+                packets[position] = value
+
+    def _record_pts(self, pts):
+        if pts is not None and (
+            self._latest_pts is None or pcr_gap_seconds(pts, self._latest_pts) > 0
+        ):
+            self._latest_pts = pts
 
 
 class RewindTrimmer:
@@ -959,6 +1165,7 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
     )
     aligner = TsAligner()
     max_rewind = ConfigHelper.get("RELAY_MAX_REWIND_SECONDS", 60)
+    output_clock = RelayOutputClock(max_rewind)
     trimmer = RewindTrimmer(
         max_rewind_seconds=max_rewind,
         max_trim_seconds=ConfigHelper.get("RELAY_TRIM_MAX_SECONDS", 3),
@@ -1118,6 +1325,15 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
                                     f"[{client_id}] Relay found no clock in the new burst of "
                                     f"stream {upstream.stream_id}; nothing dropped"
                                 )
+                    if out and aligner.is_ts:
+                        previous_offset = output_clock.offset
+                        out = output_clock.feed(out)
+                        if output_clock.offset and output_clock.offset != previous_offset:
+                            logger.info(
+                                f"[{client_id}] Relay rebased MPEG-TS timestamps on "
+                                f"stream {upstream.stream_id} by "
+                                f"{pcr_gap_seconds(output_clock.offset, 0):+.3f}s"
+                            )
                     if out:
                         t_yield = now()
                         yield out
@@ -1130,6 +1346,9 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
                 continue
 
             # This upstream is over: find the next one and keep the player.
+            held = output_clock.finish()
+            if held:
+                yield held
             previous = upstream
             session_length = t0 - session_started
             prefer = previous.stream_id
@@ -1213,8 +1432,9 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
             )
             _update_registration(redis_client, client_id, upstream)
             same_stream = upstream.stream_id == previous.stream_id
-            last_clock = monitor.last_pcr
+            last_clock = output_clock.last_raw_pcr
             monitor.new_upstream(same_stream=same_stream)
+            output_clock.new_upstream(same_stream)
             trimmer.stop()
             if trim_rewind and same_stream and last_clock is not None:
                 trimmer.start(last_clock)

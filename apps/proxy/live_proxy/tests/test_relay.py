@@ -108,6 +108,96 @@ def chunk(pcr=None, packets=10):
     return first + ts_packet() * (packets - 1)
 
 
+def with_counter(data, counter):
+    packets = bytearray(data)
+    for index in range(3, len(packets), relay.TS_PACKET_SIZE):
+        packets[index] = (packets[index] & 0xF0) | counter
+    return bytes(packets)
+
+
+def pes_timestamp(value, prefix):
+    upper, rest = divmod(value, 1 << 30)
+    middle, lower = divmod(rest, 1 << 15)
+    return bytes([prefix << 4 | upper << 1 | 1]) + b"".join(
+        ((part << 1) | 1).to_bytes(2, "big") for part in (middle, lower)
+    )
+
+
+def pes_header(pts, dts=None):
+    if dts is None:
+        return b"\x00\x00\x01\xc0\x00\x00\x80\x80\x05" + pes_timestamp(pts, 2)
+    return (b"\x00\x00\x01\xe0\x00\x00\x80\xc0\x0a"
+            + pes_timestamp(pts, 3) + pes_timestamp(dts, 1))
+
+
+def payload_packet(payload, pid, *, start=True, counter=0):
+    adaptation_size = 184 - len(payload)
+    return bytes([
+        0x47, (0x40 if start else 0) | (pid >> 8), pid & 0xFF,
+        0x30 | counter, adaptation_size - 1, 0,
+    ]) + b"\xff" * (adaptation_size - 2) + payload
+
+
+class RelayOutputClockTests(SimpleTestCase):
+    def test_same_stream_on_a_new_clock_shifts_pcr_pts_and_dts_by_the_same_offset(self):
+        clock = relay.RelayOutputClock(60)
+        self.assertEqual(clock.feed(ts_packet(900)), ts_packet(900))
+        clock.new_upstream(same_stream=True)
+        new_pcr = 600 * PCR_HZ
+        video = payload_packet(pes_header(new_pcr + 200, new_pcr + 100), 0x101)
+        audio = payload_packet(pes_header(new_pcr + 300), 0x102)
+
+        self.assertEqual(clock.feed(video), b"")
+        # Preserve the fractional part of the source PCR.
+        pcr_packet = ts_packet(new_pcr)
+        pcr_packet = pcr_packet[:11] + b"\x63" + pcr_packet[12:]
+        expected_pcr = ts_packet(901)
+        expected_pcr = expected_pcr[:11] + b"\x63" + expected_pcr[12:]
+        self.assertEqual(
+            clock.feed(pcr_packet + audio),
+            payload_packet(pes_header(1101, 1001), 0x101)
+            + with_counter(expected_pcr, 1) + payload_packet(pes_header(1201), 0x102),
+        )
+
+        clock.new_upstream(same_stream=True)
+        self.assertEqual(clock.feed(ts_packet(new_pcr + 10)), with_counter(ts_packet(911), 2))
+
+    def test_split_pes_across_reads_with_an_interleaved_pid_and_wrapping_timestamps(self):
+        clock = relay.RelayOutputClock(60)
+        clock.feed(ts_packet(relay.PCR_WRAP - 3))
+        clock.new_upstream(same_stream=False)
+        source = pes_header(115, 101)
+        expected = pes_header(13, relay.PCR_WRAP - 1)
+        prefix = payload_packet(source[:12], 0x101, counter=15)
+        suffix = payload_packet(source[12:], 0x101, start=False)
+
+        self.assertEqual(
+            clock.feed(ts_packet(100) + prefix), with_counter(ts_packet(relay.PCR_WRAP - 2), 1)
+        )
+        self.assertEqual(clock.feed(relay.NULL_PACKET), b"")
+        self.assertEqual(
+            clock.feed(suffix),
+            payload_packet(expected[:12], 0x101, counter=15) + relay.NULL_PACKET
+            + payload_packet(expected[12:], 0x101, start=False),
+        )
+        self.assertEqual(clock.feed(ts_packet(105)), with_counter(ts_packet(3), 1))
+
+    def test_rebase_waits_for_previously_queued_frames(self):
+        clock = relay.RelayOutputClock(60)
+        clock.feed(ts_packet(90_000) + payload_packet(pes_header(135_000), 0x101))
+        clock.new_upstream(same_stream=False)
+        self.assertEqual(clock.feed(ts_packet(90)), with_counter(ts_packet(135_001), 1))
+
+    def test_source_without_pcr_is_passed_through_after_the_bounded_probe(self):
+        clock = relay.RelayOutputClock(60)
+        clock.MAX_CLOCK_PROBE = relay.TS_PACKET_SIZE * 2
+        clock.feed(ts_packet(900))
+        clock.new_upstream(same_stream=False)
+        self.assertEqual(clock.feed(ts_packet()), b"")
+        self.assertEqual(clock.feed(ts_packet()), ts_packet() * 2)
+        self.assertEqual(clock.feed(ts_packet(100)), ts_packet(100))
+
+
 def fast_config(**overrides):
     """Override some ConfigHelper values (relay and views read the same class)."""
     real = relay.ConfigHelper.get
@@ -654,7 +744,7 @@ class GeneratorTests(SimpleTestCase):
             reopen=reopen, now=self.clock,
         ))
 
-        self.assertEqual(out, [chunk(0), chunk(10 * PCR_HZ), chunk(50 * PCR_HZ)])
+        self.assertEqual(out, [chunk(0), chunk(10 * PCR_HZ), with_counter(chunk(10 * PCR_HZ + 1), 1)])
         self.assertEqual(reopen.calls[:2], [7, None])
         self.assertEqual(self.redis.get(relay.dead_stream_key(7)), relay.DEAD_NO_DATA)
 
@@ -708,7 +798,7 @@ class GeneratorTests(SimpleTestCase):
         self.assertIn("dropped 4.0s)", text)
 
     @patch.object(relay, "release_profile_slot")
-    def test_other_stream_reconnect_drops_nothing(self, _release):
+    def test_other_stream_reconnect_rebases_clocks_without_dropping_packets(self, _release):
         first = [chunk(i * PCR_HZ) for i in range(20, 31)]
         second = [chunk(i * PCR_HZ) for i in range(26, 29)]
         reopen = self._reopen(self._upstream(second, stream_id=8, profile_id=80))
@@ -718,7 +808,22 @@ class GeneratorTests(SimpleTestCase):
                 self._upstream(first), "c1", "chan", self.redis, reopen=reopen, now=self.clock,
             ))
 
-        self.assertEqual(out, first + second)
+        self.assertEqual(out, first + [with_counter(chunk(i * PCR_HZ + 1), 1) for i in range(30, 33)])
+
+    @patch.object(relay, "release_profile_slot")
+    def test_same_stream_reconnect_on_another_clock_rebases_the_entire_burst(self, _release):
+        first = chunk(600 * PCR_HZ)
+        second = chunk(9 * PCR_HZ)
+        reopen = self._reopen(self._upstream([second]))
+
+        with self.assertLogs(relay.logger, level="INFO") as logs:
+            out = list(relay_generator(
+                self._upstream([first]), "c1", "chan", self.redis, reopen=reopen, now=self.clock,
+            ))
+
+        self.assertEqual(out, [first, with_counter(chunk(600 * PCR_HZ + 1), 1)])
+        self.assertIn("Relay rebased MPEG-TS timestamps on stream 7 by +591.000s",
+                      "\n".join(logs.output))
 
     @patch.object(relay, "release_profile_slot")
     def test_provider_close_reconnects_without_ending_player(self, mock_release):
@@ -732,7 +837,7 @@ class GeneratorTests(SimpleTestCase):
         )
         out = [next(gen) for _ in range(4)]
 
-        self.assertEqual(out, first + second[:1])
+        self.assertEqual(out, first + [with_counter(chunk(2 * PCR_HZ + 1), 1)])
         reopen.assert_called_once_with(7)
         mock_release.assert_called_once_with(70, self.redis)
         registration = self.redis.data[relay.client_key("c1")]
