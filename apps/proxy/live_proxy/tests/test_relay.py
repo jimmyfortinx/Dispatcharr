@@ -874,7 +874,7 @@ class GeneratorTests(SimpleTestCase):
         second = [video_sample((9 + i) * PCR_HZ, i + 4) for i in range(3)]
         reopen = self._reopen(self._upstream(second))
 
-        with self.assertLogs(relay.logger, level="INFO") as logs:
+        with fast_config(RELAY_TRIM_MAX_SECONDS=10), self.assertLogs(relay.logger, level="INFO") as logs:
             out = list(relay_generator(
                 self._upstream(first), "c1", "chan", self.redis, reopen=reopen, now=self.clock,
             ))
@@ -886,6 +886,41 @@ class GeneratorTests(SimpleTestCase):
             "matched 3 video payloads, estimated 5.0s of replay",
             "\n".join(logs.output),
         )
+
+    @patch.object(relay, "release_profile_slot")
+    def test_same_stream_content_trim_before_rebase(self, _release):
+        first = [video_sample((100 + i) * PCR_HZ, i) for i in range(10)]
+        # Starts 64s behind the old clock. After trimming, the retained PCR is
+        # only 59s behind, so the rebase must still use the new timeline.
+        second = [video_sample((45 + i) * PCR_HZ, i + 4) for i in range(8)]
+        reopen = self._reopen(self._upstream([b"".join(second[:3]), b"".join(second[3:])]))
+
+        with self.assertLogs(relay.logger, level="INFO") as logs:
+            out = list(relay_generator(
+                self._upstream(first), "c1", "chan", self.redis, reopen=reopen, now=self.clock,
+            ))
+
+        self.assertEqual(out[:len(first)], first)
+        self.assertEqual(len(out[-1]), sum(map(len, second[5:])))
+        self.assertGreater(read_pcr(out[-1]), 109 * PCR_HZ)
+        self.assertIn("Relay dropped 5.0s of matched video", "\n".join(logs.output))
+
+    @patch.object(relay, "release_profile_slot")
+    def test_content_trim_falls_back_when_burst_does_not_catch_up(self, _release):
+        first = [video_sample((600 + i) * PCR_HZ, i) for i in range(10)]
+        second = [video_sample((9 + i) * PCR_HZ, i + 4) for i in range(7)]
+        reopen = self._reopen(self._upstream(
+            [b"".join(second[:3]), second[3], b"".join(second[4:])],
+        ))
+
+        with self.assertLogs(relay.logger, level="INFO") as logs:
+            out = list(relay_generator(
+                self._upstream(first), "c1", "chan", self.redis, reopen=reopen, now=self.clock,
+            ))
+
+        self.assertEqual(sum(map(len, out)), sum(map(len, first + second)))
+        self.assertIn("estimated 5.0s of replay", "\n".join(logs.output))
+        self.assertNotIn("dropped 5.0s of matched video", "\n".join(logs.output))
 
     @patch.object(relay, "release_profile_slot")
     def test_provider_close_reconnects_without_ending_player(self, mock_release):

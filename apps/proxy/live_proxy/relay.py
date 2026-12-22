@@ -20,7 +20,9 @@ Dispatcharr still watches the bytes on the way:
 - when the source changes clocks, Relay shifts the outgoing PCR, PTS and DTS
   together so the player's timeline continues across the reconnect.
 - matching video payloads on either side of a reconnect estimate how much
-  content was replayed, including across different clocks.
+  content was replayed, including across different clocks. For the same
+  stream, the replay is cut if the burst reaches the matching position within
+  the same trim budget.
 - bytes arrive but the MPEG-TS clock (PCR) stops for ``RELAY_CLOCK_FROZEN_SECONDS``: dead
 - media time grows slower than wall time over ``RELAY_SLOW_WINDOW_SECONDS``: logged only
 
@@ -361,6 +363,16 @@ class VideoReplayProbe:
         self._video_pid = self._sample_pcr = self._counter = None
         self._sample = bytearray()
         self._bytes = 0
+        self.replay_target = None
+
+    def take_comparison(self):
+        """Move the previous history to a separate probe for held packets."""
+        if not self._old_sequences:
+            return None
+        probe = VideoReplayProbe()
+        probe._old_sequences, self._old_sequences = self._old_sequences, None
+        probe._old_edge = self._old_edge
+        return probe
 
     def reconnect(self):
         # Repeated sequences in the old video give an ambiguous match.
@@ -473,8 +485,78 @@ class VideoReplayProbe:
             pcr_gap_seconds(self._old_edge, old_first)
             + pcr_gap_seconds(new_first, self._first_pcr)
         )
+        if 0 < rewind <= self.HISTORY_SECONDS:
+            self.replay_target = (self._first_pcr + round(rewind * PCR_HZ)) % PCR_WRAP
         self._old_sequences = None
         return f"matched 3 video payloads, estimated {max(0, rewind):.1f}s of replay"
+
+
+class ContentRewindTrimmer:
+    """Hold an initial burst until its video matches and it catches up."""
+
+    MAX_PENDING = 32 * 1024 * 1024
+
+    def __init__(self, now):
+        self._now = now
+        self.deadline = None
+        self.result = None
+        self.dropped = None
+        self._probe = None
+        self._pending = bytearray()
+        self._scanned = 0
+        self._first_pcr = self._last_pcr = None
+
+    def start(self, probe, deadline):
+        self._probe = probe
+        self.deadline = deadline
+        self._scanned = 0
+        self._first_pcr = self._last_pcr = None
+
+    def stop(self):
+        if self._probe is not None:
+            if self._probe.replay_target is not None and self.dropped is None:
+                self.result = "replay matched but no safe cut found; forwarding the held burst"
+            else:
+                self.result = self._probe.finish() or self.result
+        data = bytes(self._pending)
+        self._pending.clear()
+        self.deadline = None
+        self._probe = None
+        return data
+
+    def feed(self, data):
+        if self.deadline is None:
+            return data
+        if self._now() >= self.deadline or len(self._pending) + len(data) > self.MAX_PENDING:
+            return self.stop() + data
+        self._pending.extend(data)
+        if self._probe.replay_target is None:
+            self.result = self._probe.feed(data)
+            if self._probe.replay_target is None:
+                return self.stop() if self.result else b""
+
+        target = self._probe.replay_target
+        for offset in range(self._scanned, len(self._pending), TS_PACKET_SIZE):
+            pcr = read_pcr(self._pending, offset)
+            if pcr is None:
+                continue
+            if self._first_pcr is None:
+                self._first_pcr = pcr
+            if self._last_pcr is not None and not (
+                -0.25 <= pcr_gap_seconds(pcr, self._last_pcr) <= PCR_MAX_STEP_SECONDS
+            ):
+                return self.stop()
+            self._last_pcr = pcr
+            if pcr_gap_seconds(pcr, target) >= 0:
+                if self._now() >= self.deadline:
+                    return self.stop()
+                self.dropped = (pcr_gap_seconds(pcr, self._first_pcr), offset)
+                out = bytes(self._pending[offset:])
+                self._pending.clear()
+                self.stop()
+                return out
+        self._scanned = len(self._pending)
+        return b""
 
 
 def _shift_pes_timestamps(header, offset):
@@ -712,6 +794,10 @@ class RewindTrimmer:
     @property
     def active(self):
         return self._target is not None
+
+    @property
+    def deadline(self):
+        return self._started + self.max_trim_seconds
 
     def start(self, target_pcr):
         self._target = target_pcr
@@ -1306,6 +1392,7 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
     max_rewind = ConfigHelper.get("RELAY_MAX_REWIND_SECONDS", 60)
     output_clock = RelayOutputClock(max_rewind)
     replay_probe = VideoReplayProbe()
+    content_trimmer = ContentRewindTrimmer(now)
     trimmer = RewindTrimmer(
         max_rewind_seconds=max_rewind,
         max_trim_seconds=ConfigHelper.get("RELAY_TRIM_MAX_SECONDS", 3),
@@ -1343,6 +1430,39 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
                 client_id, reconnects, upstream.stream_id, channel_id, result,
             )
 
+    def deliver(data):
+        if data and aligner.is_ts:
+            previous_offset = output_clock.offset
+            data = output_clock.feed(data)
+            if output_clock.offset and output_clock.offset != previous_offset:
+                logger.info(
+                    f"[{client_id}] Relay rebased MPEG-TS timestamps on "
+                    f"stream {upstream.stream_id} by "
+                    f"{pcr_gap_seconds(output_clock.offset, 0):+.3f}s"
+                )
+        if data:
+            if aligner.is_ts:
+                log_replay(replay_probe.feed(data))
+            t_yield = now()
+            yield data
+            monitor.client_wait += now() - t_yield
+
+    def log_content_trim():
+        log_replay(content_trimmer.result)
+        content_trimmer.result = None
+        if content_trimmer.dropped is not None:
+            seconds, dropped = content_trimmer.dropped
+            content_trimmer.dropped = None
+            # The first clock after trimming may look close to the old raw
+            # clock even though the burst started on a different timeline.
+            output_clock.new_upstream(same_stream=False)
+            state["trimmed_seconds"] += seconds
+            logger.info(
+                "[%s] Relay dropped %.1fs of matched video after reconnect %s "
+                "on stream %s (%.1f MB)",
+                client_id, seconds, reconnects, upstream.stream_id, dropped / 1_000_000,
+            )
+
     def heartbeat():
         t = now()
         if t - state["last_heartbeat"] < HEARTBEAT_SECONDS:
@@ -1364,9 +1484,18 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
     def wait_for(greenlet):
         """Wait for a greenlet; null packets keep the player connected meanwhile."""
         while True:
-            greenlet.join(timeout=keepalive_every)
+            deadline = content_trimmer.deadline
+            timeout = keepalive_every if deadline is None else min(
+                keepalive_every, max(0, deadline - now())
+            )
+            greenlet.join(timeout=timeout)
             if greenlet.ready():
                 return outcome(greenlet)
+            if deadline is not None and now() >= deadline:
+                held = content_trimmer.stop()
+                log_content_trim()
+                yield from deliver(held)
+                continue
             if now() - state["last_data"] >= give_up_seconds:
                 raise _GiveUp()
             if aligner.keepalive_allowed:
@@ -1473,22 +1602,16 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
                                     f"[{client_id}] Relay found no clock in the new burst of "
                                     f"stream {upstream.stream_id}; nothing dropped"
                                 )
-                    if out and aligner.is_ts:
-                        previous_offset = output_clock.offset
-                        out = output_clock.feed(out)
-                        if output_clock.offset and output_clock.offset != previous_offset:
-                            logger.info(
-                                f"[{client_id}] Relay rebased MPEG-TS timestamps on "
-                                f"stream {upstream.stream_id} by "
-                                f"{pcr_gap_seconds(output_clock.offset, 0):+.3f}s"
-                            )
-                    if out:
-                        if aligner.is_ts:
-                            log_replay(replay_probe.feed(out))
-                        t_yield = now()
-                        yield out
-                        # Time the server spent handing the bytes to the player.
-                        monitor.client_wait += now() - t_yield
+                            elif kind == "other_clock":
+                                probe = replay_probe.take_comparison()
+                                if probe is not None:
+                                    content_trimmer.start(probe, trimmer.deadline)
+                    if aligner.is_ts:
+                        out = content_trimmer.feed(out)
+                    else:
+                        out = content_trimmer.stop() + out
+                    log_content_trim()
+                    yield from deliver(out)
                     heartbeat()
                     continue
             elif upstream_end is None and dead_reason is None:
@@ -1496,6 +1619,9 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
                 continue
 
             # This upstream is over: find the next one and keep the player.
+            held = content_trimmer.stop()
+            log_content_trim()
+            yield from deliver(held)
             held = output_clock.finish()
             if held:
                 log_replay(replay_probe.feed(held))
@@ -1602,6 +1728,8 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
         end_reason = "client_closed"
         raise
     finally:
+        content_trimmer.stop()
+        log_content_trim()
         log_replay(replay_probe.finish())
         if pending is not None and not pending.ready():
             if pending_opens:
