@@ -889,7 +889,7 @@ class PromoteChannelWhenBufferReadyTests(TestCase):
         "apps.proxy.live_proxy.init_buffer.ConfigHelper.advanced_stream_analysis",
         return_value=False,
     )
-    @patch("apps.proxy.live_proxy.init_buffer.ConfigHelper.initial_behind_chunks", return_value=4)
+    @patch("apps.proxy.live_proxy.init_buffer.ConfigHelper.connection_ready_chunks", return_value=4)
     def test_buffer_ready_with_clients_becomes_active(self, _mock_chunks, _mock_advanced_stream_analysis):
         # Chunk-count gate path (Advanced stream analysis off).
         redis = MagicMock()
@@ -911,7 +911,7 @@ class PromoteChannelWhenBufferReadyTests(TestCase):
         "apps.proxy.live_proxy.init_buffer.ConfigHelper.advanced_stream_analysis",
         return_value=False,
     )
-    @patch("apps.proxy.live_proxy.init_buffer.ConfigHelper.initial_behind_chunks", return_value=4)
+    @patch("apps.proxy.live_proxy.init_buffer.ConfigHelper.connection_ready_chunks", return_value=4)
     def test_buffer_ready_without_clients_becomes_waiting(self, _mock_chunks, _mock_advanced_stream_analysis):
         # Chunk-count gate path (Advanced stream analysis off).
         redis = MagicMock()
@@ -937,7 +937,7 @@ class PromoteChannelWhenBufferReadyTests(TestCase):
         "apps.proxy.live_proxy.init_buffer.ConfigHelper.advanced_stream_analysis",
         return_value=False,
     )
-    @patch("apps.proxy.live_proxy.init_buffer.ConfigHelper.initial_behind_chunks", return_value=4)
+    @patch("apps.proxy.live_proxy.init_buffer.ConfigHelper.connection_ready_chunks", return_value=4)
     def test_buffer_not_ready_does_not_promote(self, _mock_chunks, _mock_advanced_stream_analysis):
         # Chunk-count gate path (Advanced stream analysis off).
         redis = MagicMock()

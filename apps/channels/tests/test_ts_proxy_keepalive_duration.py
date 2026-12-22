@@ -11,6 +11,16 @@ from unittest.mock import MagicMock, patch
 from django.test import TestCase
 
 
+class IndexedBuffer:
+    def __init__(self, index):
+        self.index = index
+        self.read_indexed = MagicMock(return_value=([], index))
+        self.find_oldest_available_chunk = MagicMock(return_value=None)
+
+    def get_optimized_client_data_indexed(self, local_index):
+        return self.read_indexed(local_index)
+
+
 def _make_generator(consecutive_empty=10, local_index=10, buffer_index=10):
     """Minimal StreamGenerator stub for testing _stream_data_generator logic."""
     from apps.proxy.live_proxy.output.ts.generator import StreamGenerator
@@ -39,12 +49,8 @@ def _make_generator(consecutive_empty=10, local_index=10, buffer_index=10):
     # Mid-chunk join trim is armed only on the first real delivery.
     gen._join_target = None
 
-    buffer = MagicMock()
-    buffer.index = buffer_index
-    # The generator unpacks ([(index, bytes), ...], next_index).
-    buffer.get_optimized_client_data_indexed.return_value = ([], local_index)
-    buffer.find_oldest_available_chunk.return_value = None
-    gen.buffer = buffer
+    gen.buffer = IndexedBuffer(buffer_index)
+    gen.buffer.read_indexed.return_value = ([], local_index)
 
     return gen
 
@@ -126,7 +132,7 @@ class KeepaliveDurationCapTests(TestCase):
         no_chunks = ([], gen.local_index)
 
         # Sequence: no data (keepalive), then real data, then stop.
-        gen.buffer.get_optimized_client_data_indexed.side_effect = [
+        gen.buffer.read_indexed.side_effect = [
             no_chunks,    # iteration 1: keepalive
             real_chunks,  # iteration 2: real data, should reset the timer
             no_chunks,    # iteration 3: keepalive again, timer restarts fresh

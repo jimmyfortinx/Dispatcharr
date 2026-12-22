@@ -429,6 +429,7 @@ class TsProxyStalkerReconnectTests(TestCase):
         manager = StreamManager.__new__(StreamManager)
         manager.channel_id = "channel-1"
         manager.current_stream_id = self.stream.id
+        manager.advanced_stream_analysis = False
         manager.buffering_speed = 1.0
         manager.buffering_timeout = 15
         manager.buffering = True
@@ -461,6 +462,7 @@ class TsProxyStalkerReconnectTests(TestCase):
         manager = StreamManager.__new__(StreamManager)
         manager.channel_id = "channel-1"
         manager.current_stream_id = self.stream.id
+        manager.advanced_stream_analysis = False
         manager.buffering_speed = 1.0
         manager.buffering_timeout = 15
         manager.buffering = True

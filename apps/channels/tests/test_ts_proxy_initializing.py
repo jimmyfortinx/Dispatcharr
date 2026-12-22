@@ -244,6 +244,7 @@ class PreActiveStateTests(TestCase):
 class ConnectionReadyThresholdTests(TestCase):
     def test_waiting_for_clients_uses_connection_ready_chunks(self):
         sm = _make_stream_manager()
+        sm.advanced_stream_analysis = False
         redis = sm.buffer.redis_client
         metadata_key = RedisKeys.channel_metadata(CHANNEL_ID)
         buffer_index_key = RedisKeys.buffer_index(CHANNEL_ID)
@@ -273,15 +274,12 @@ class ConnectionReadyThresholdTests(TestCase):
             "apps.proxy.live_proxy.input.manager.ConfigHelper.connection_ready_chunks",
             return_value=1,
         ), patch(
-            "apps.proxy.live_proxy.input.manager.ConfigHelper.initial_behind_chunks",
-            return_value=1,
-        ), patch(
             "apps.proxy.live_proxy.services.channel_service.ProxyServer.get_instance",
             return_value=mock_proxy_server,
         ):
             result = sm._set_waiting_for_clients()
 
-        self.assertIsNone(result)
+        self.assertTrue(result)
         redis.hset.assert_called_with(
             metadata_key,
             mapping={
