@@ -19,6 +19,8 @@ Dispatcharr still watches the bytes on the way:
   picture does not jump back.
 - when the source changes clocks, Relay shifts the outgoing PCR, PTS and DTS
   together so the player's timeline continues across the reconnect.
+- matching video payloads on either side of a reconnect estimate how much
+  content was replayed, including across different clocks.
 - bytes arrive but the MPEG-TS clock (PCR) stops for ``RELAY_CLOCK_FROZEN_SECONDS``: dead
 - media time grows slower than wall time over ``RELAY_SLOW_WINDOW_SECONDS``: logged only
 
@@ -39,6 +41,7 @@ import inspect
 import time
 from collections import deque
 from dataclasses import dataclass
+from hashlib import blake2s
 from typing import Callable
 from urllib.parse import urlsplit
 
@@ -336,6 +339,142 @@ def pcr_gap_seconds(pcr, reference):
     """Signed seconds from ``reference`` to ``pcr``, across a 33-bit wrap."""
     half = PCR_WRAP // 2
     return (((pcr - reference + half) % PCR_WRAP) - half) / PCR_HZ
+
+
+class VideoReplayProbe:
+    """Compare video payloads sent before and after a reconnect."""
+
+    HISTORY_SECONDS = 90
+    PROBE_SECONDS = 8
+    PROBE_BYTES = 8 * 1024 * 1024
+    SAMPLE_BYTES = 256
+
+    def __init__(self):
+        self._old_sequences = None
+        self._old_edge = None
+        self._reset_source()
+
+    def _reset_source(self):
+        self._history = deque(maxlen=4096)
+        self._sequence = deque(maxlen=3)
+        self._first_pcr = self._pcr = None
+        self._video_pid = self._sample_pcr = self._counter = None
+        self._sample = bytearray()
+        self._bytes = 0
+
+    def reconnect(self):
+        # Repeated sequences in the old video give an ambiguous match.
+        self._old_sequences = {}
+        self._old_edge = self._pcr
+        recent = deque(maxlen=3)
+        for fingerprint, pcr in self._history:
+            if not 0 <= pcr_gap_seconds(self._old_edge, pcr) <= self.HISTORY_SECONDS:
+                continue
+            recent.append((fingerprint, pcr))
+            if len(recent) == recent.maxlen:
+                key = tuple(sample for sample, _ in recent)
+                if len(set(key)) == len(key):
+                    self._old_sequences[key] = (
+                        None if key in self._old_sequences else (recent[0][1], pcr)
+                    )
+        self._reset_source()
+
+    def finish(self):
+        """Return the outstanding probe result when the source ends."""
+        if self._old_sequences is None:
+            return None
+        message = (
+            "no matching sequence in the reconnect sample"
+            if self._old_sequences else "insufficient video samples before reconnect"
+        )
+        self._old_sequences = None
+        return message
+
+    def feed(self, data):
+        """Sample complete TS packets without holding or changing outgoing data."""
+        result = None
+        self._bytes += len(data)
+        for start in range(0, len(data) - TS_PACKET_SIZE + 1, TS_PACKET_SIZE):
+            if data[start] != TS_SYNC_BYTE:
+                self._sample_pcr = None
+                continue
+            pcr = read_pcr(data, start)
+            if pcr is not None:
+                self._pcr = pcr
+                if self._first_pcr is None:
+                    self._first_pcr = pcr
+                if self._old_sequences is not None and (
+                    pcr_gap_seconds(pcr, self._first_pcr) >= self.PROBE_SECONDS
+                ):
+                    result = self.finish()
+            fingerprint = self._sample_video(data, start)
+            if fingerprint is not None:
+                self._history.append(fingerprint)
+                if self._old_sequences:
+                    self._sequence.append(fingerprint)
+                    result = self._match_sequence() or result
+        if self._bytes >= self.PROBE_BYTES:
+            result = self.finish() or result
+        return result
+
+    def _sample_video(self, data, start):
+        flags = data[start + 3]
+        if flags & 0xD0 != 0x10 or data[start + 1] & 0x80:
+            return None
+        pid = ((data[start + 1] & 0x1F) << 8) | data[start + 2]
+        if self._video_pid is not None and pid != self._video_pid:
+            return None
+        offset = start + 4
+        end = start + TS_PACKET_SIZE
+        if flags & 0x20:
+            offset += 1 + data[offset]
+        if offset >= end:
+            return None
+        counter = flags & 0x0F
+        if data[start + 1] & 0x40:
+            self._sample_pcr = None
+            if (
+                self._pcr is None or end - offset < 4
+                or data[offset:offset + 3] != b"\x00\x00\x01"
+                or not 0xE0 <= data[offset + 3] <= 0xEF
+            ):
+                return None
+            self._video_pid = pid
+            self._sample_pcr = self._pcr
+            self._sample.clear()
+        elif self._sample_pcr is None or counter != (self._counter + 1) % 16:
+            self._sample_pcr = None
+            return None
+        self._counter = counter
+        self._sample.extend(data[offset:end])
+        if len(self._sample) < 9:
+            return None
+        payload = 9 + self._sample[8]
+        if len(self._sample) < payload + self.SAMPLE_BYTES:
+            return None
+        sample = self._sample[payload:payload + self.SAMPLE_BYTES]
+        pcr, self._sample_pcr = self._sample_pcr, None
+        return blake2s(sample, digest_size=16).digest(), pcr
+
+    def _match_sequence(self):
+        if len(self._sequence) < self._sequence.maxlen:
+            return None
+        key = tuple(sample for sample, _ in self._sequence)
+        match = self._old_sequences.get(key)
+        if match is None:
+            return None
+        old_first, old_last = match
+        new_first, new_last = self._sequence[0][1], self._sequence[-1][1]
+        old_span = pcr_gap_seconds(old_last, old_first)
+        new_span = pcr_gap_seconds(new_last, new_first)
+        if abs(old_span - new_span) > 0.5:
+            return None
+        rewind = (
+            pcr_gap_seconds(self._old_edge, old_first)
+            + pcr_gap_seconds(new_first, self._first_pcr)
+        )
+        self._old_sequences = None
+        return f"matched 3 video payloads, estimated {max(0, rewind):.1f}s of replay"
 
 
 def _shift_pes_timestamps(header, offset):
@@ -1166,6 +1305,7 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
     aligner = TsAligner()
     max_rewind = ConfigHelper.get("RELAY_MAX_REWIND_SECONDS", 60)
     output_clock = RelayOutputClock(max_rewind)
+    replay_probe = VideoReplayProbe()
     trimmer = RewindTrimmer(
         max_rewind_seconds=max_rewind,
         max_trim_seconds=ConfigHelper.get("RELAY_TRIM_MAX_SECONDS", 3),
@@ -1194,6 +1334,14 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
     short_sessions = 0
     pending = pending_open
     pending_opens = pending_open is not None
+
+    def log_replay(result):
+        if result is not None:
+            logger.info(
+                "[%s] Relay content probe after reconnect %s on stream %s "
+                "for channel %s: %s",
+                client_id, reconnects, upstream.stream_id, channel_id, result,
+            )
 
     def heartbeat():
         t = now()
@@ -1335,6 +1483,8 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
                                 f"{pcr_gap_seconds(output_clock.offset, 0):+.3f}s"
                             )
                     if out:
+                        if aligner.is_ts:
+                            log_replay(replay_probe.feed(out))
                         t_yield = now()
                         yield out
                         # Time the server spent handing the bytes to the player.
@@ -1348,7 +1498,9 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
             # This upstream is over: find the next one and keep the player.
             held = output_clock.finish()
             if held:
+                log_replay(replay_probe.feed(held))
                 yield held
+            log_replay(replay_probe.finish())
             previous = upstream
             session_length = t0 - session_started
             prefer = previous.stream_id
@@ -1435,6 +1587,7 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
             last_clock = output_clock.last_raw_pcr
             monitor.new_upstream(same_stream=same_stream)
             output_clock.new_upstream(same_stream)
+            replay_probe.reconnect()
             trimmer.stop()
             if trim_rewind and same_stream and last_clock is not None:
                 trimmer.start(last_clock)
@@ -1449,6 +1602,7 @@ def relay_generator(upstream, client_id, channel_id, redis_client, user=None,
         end_reason = "client_closed"
         raise
     finally:
+        log_replay(replay_probe.finish())
         if pending is not None and not pending.ready():
             if pending_opens:
                 # Still opening: close what it opens once it is done.

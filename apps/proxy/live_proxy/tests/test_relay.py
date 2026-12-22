@@ -138,6 +138,49 @@ def payload_packet(payload, pid, *, start=True, counter=0):
     ]) + b"\xff" * (adaptation_size - 2) + payload
 
 
+def video_sample(pcr, content, pid=0x101):
+    pes = pes_header(pcr + 100, pcr + 50) + bytes([content]) * 256
+    return (
+        ts_packet(pcr)
+        + payload_packet(pes[:170], pid, counter=15)
+        + payload_packet(pes[170:], pid, start=False)
+    )
+
+
+class VideoReplayProbeTests(SimpleTestCase):
+    def test_matches_payloads_with_different_timestamps_and_pid(self):
+        probe = relay.VideoReplayProbe()
+        for second in range(10):
+            self.assertIsNone(probe.feed(video_sample(second * PCR_HZ, second)))
+
+        probe.reconnect()
+        for second in range(2):
+            self.assertIsNone(probe.feed(video_sample((910 + second) * PCR_HZ, second + 4, 0x102)))
+        self.assertEqual(
+            probe.feed(video_sample(912 * PCR_HZ, 6, 0x102)),
+            "matched 3 video payloads, estimated 5.0s of replay",
+        )
+        self.assertIsNone(probe.finish())
+
+    def test_repeated_sequence_is_inconclusive(self):
+        probe = relay.VideoReplayProbe()
+        for second in range(6):
+            probe.feed(video_sample(second * PCR_HZ, second % 3))
+        probe.reconnect()
+        for second in range(3):
+            self.assertIsNone(probe.feed(video_sample((20 + second) * PCR_HZ, second)))
+        self.assertEqual(probe.finish(), "no matching sequence in the reconnect sample")
+
+    def test_probe_ends_at_the_byte_limit_without_a_clock(self):
+        probe = relay.VideoReplayProbe()
+        probe.PROBE_BYTES = relay.TS_PACKET_SIZE * 2
+        probe.reconnect()
+        self.assertIsNone(probe.feed(relay.NULL_PACKET))
+        self.assertEqual(
+            probe.feed(relay.NULL_PACKET), "insufficient video samples before reconnect"
+        )
+
+
 class RelayOutputClockTests(SimpleTestCase):
     def test_same_stream_on_a_new_clock_shifts_pcr_pts_and_dts_by_the_same_offset(self):
         clock = relay.RelayOutputClock(60)
@@ -824,6 +867,25 @@ class GeneratorTests(SimpleTestCase):
         self.assertEqual(out, [first, with_counter(chunk(600 * PCR_HZ + 1), 1)])
         self.assertIn("Relay rebased MPEG-TS timestamps on stream 7 by +591.000s",
                       "\n".join(logs.output))
+
+    @patch.object(relay, "release_profile_slot")
+    def test_reconnect_logs_video_replay_after_rebasing(self, _release):
+        first = [video_sample((600 + i) * PCR_HZ, i) for i in range(10)]
+        second = [video_sample((9 + i) * PCR_HZ, i + 4) for i in range(3)]
+        reopen = self._reopen(self._upstream(second))
+
+        with self.assertLogs(relay.logger, level="INFO") as logs:
+            out = list(relay_generator(
+                self._upstream(first), "c1", "chan", self.redis, reopen=reopen, now=self.clock,
+            ))
+
+        self.assertEqual(out[:len(first)], first)
+        self.assertEqual(sum(map(len, out)), sum(map(len, first + second)))
+        self.assertIn(
+            "Relay content probe after reconnect 1 on stream 7 for channel chan: "
+            "matched 3 video payloads, estimated 5.0s of replay",
+            "\n".join(logs.output),
+        )
 
     @patch.object(relay, "release_profile_slot")
     def test_provider_close_reconnects_without_ending_player(self, mock_release):
