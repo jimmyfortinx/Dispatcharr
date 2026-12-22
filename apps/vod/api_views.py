@@ -352,8 +352,7 @@ class MovieViewSet(RawImageContentNegotiationMixin, viewsets.ReadOnlyModelViewSe
         )
 
         serializer = M3UMovieRelationSerializer(
-            _dedupe_relations_by_account(relations),
-            many=True,
+            _dedupe_relations_by_account(relations), many=True, context={"request": request}
         )
         return Response(serializer.data)
 
@@ -700,8 +699,7 @@ class SeriesViewSet(RawImageContentNegotiationMixin, viewsets.ReadOnlyModelViewS
         relations = get_enabled_series_relations_queryset(relations)
 
         serializer = M3USeriesRelationSerializer(
-            _dedupe_relations_by_account(relations),
-            many=True,
+            _dedupe_relations_by_account(relations), many=True, context={"request": request}
         )
         return Response(serializer.data)
 

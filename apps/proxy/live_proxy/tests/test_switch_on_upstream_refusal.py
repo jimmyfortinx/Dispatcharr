@@ -32,7 +32,7 @@ class _FakeReader:
 class SwitchOnUpstreamRefusalTests(TestCase):
     def setUp(self):
         self.redis = Mock()
-        buffer = SimpleNamespace(channel_id=CHANNEL_ID, redis_client=self.redis, stopping=False)
+        buffer = SimpleNamespace(channel_id=CHANNEL_ID, redis_client=self.redis, stopping=False, enable_media_index=Mock())
         self.manager = StreamManager(
             CHANNEL_ID, 'http://portal.example.com/play/live.php?stream=1', buffer,
             stream_id=1, worker_id='test-worker', channel_name='HGTV - US',

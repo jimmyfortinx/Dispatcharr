@@ -354,10 +354,10 @@ class StalkerPhase3RefreshRerunTests(TestCase):
 
     @patch("apps.m3u.tasks.refresh_single_m3u_account.delay")
     @patch("apps.m3u.tasks._release_task_db_connection")
-    @patch("apps.m3u.tasks.release_task_lock")
+    @patch("apps.m3u.tasks.release_owned_task_lock")
     @patch("apps.m3u.tasks._ensure_m3u_refresh_terminal_status")
     @patch("apps.m3u.tasks.TaskLockRenewer")
-    @patch("apps.m3u.tasks.acquire_task_lock", return_value=True)
+    @patch("apps.m3u.tasks.acquire_owned_task_lock", return_value="owner")
     @patch("apps.m3u.tasks._refresh_single_m3u_account_impl", return_value="ok")
     def test_refresh_single_queues_follow_up_when_pending_flag_present(
         self,
@@ -383,15 +383,16 @@ class StalkerPhase3RefreshRerunTests(TestCase):
         mock_release.assert_called_once_with(
             "refresh_single_m3u_account",
             self.account.id,
+            "owner",
         )
         mock_refresh_delay.assert_called_once_with(self.account.id)
 
     @patch("apps.m3u.tasks.refresh_single_m3u_account.delay")
     @patch("apps.m3u.tasks._release_task_db_connection")
-    @patch("apps.m3u.tasks.release_task_lock")
+    @patch("apps.m3u.tasks.release_owned_task_lock")
     @patch("apps.m3u.tasks._ensure_m3u_refresh_terminal_status")
     @patch("apps.m3u.tasks.TaskLockRenewer")
-    @patch("apps.m3u.tasks.acquire_task_lock", return_value=True)
+    @patch("apps.m3u.tasks.acquire_owned_task_lock", return_value="owner")
     @patch(
         "apps.m3u.tasks.refresh_m3u_groups",
         return_value=([], {"News": {"stalker_genre_id": "10"}}),

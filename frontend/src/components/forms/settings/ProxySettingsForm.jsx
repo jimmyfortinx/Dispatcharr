@@ -30,6 +30,8 @@ const isNumericField = (key) => {
     'new_client_behind_seconds',
     'connection_ready_chunks',
     'min_stable_time_before_reconnect',
+    'init_min_buffer_seconds',
+    'init_buffer_max_wait_seconds',
     'stream_startup_timeout',
     'connection_timeout',
     'max_retries',
@@ -50,6 +52,9 @@ const getNumericFieldMax = (key) => {
   if (key === 'new_client_behind_seconds') return 120;
   if (key === 'connection_ready_chunks') return 64;
   if (key === 'min_stable_time_before_reconnect') return 300;
+  if (key === 'init_min_buffer_seconds' || key === 'init_buffer_max_wait_seconds') {
+    return 120;
+  }
   if (key === 'stream_startup_timeout' || key === 'connection_timeout') return 120;
   if (key === 'max_retries') return 10;
   if (key === 'stream_retry_timeout') return 30;

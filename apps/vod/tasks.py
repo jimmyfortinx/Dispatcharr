@@ -12,11 +12,14 @@ from apps.m3u.utils import parse_is_adult
 from core.xtream_codes import Client as XtreamCodesClient
 from core.utils import (
     TaskLockRenewer,
+    acquire_owned_task_lock,
     acquire_task_lock,
+    release_owned_task_lock,
     release_task_lock,
     truncate_with_warning,
 )
 from apps.m3u.stalker import StalkerClient, StalkerError, StalkerRecoverableError
+
 from .models import (
     VODCategory, Series, Movie, Episode, VODLogo,
     M3USeriesRelation, M3UMovieRelation, M3UEpisodeRelation, M3UVODCategoryRelation
@@ -184,207 +187,213 @@ def _abort_vod_refresh_without_categories(account):
 @shared_task
 def refresh_vod_content(account_id):
     """Refresh VOD content for an M3U account with batch processing for improved performance"""
+    token = acquire_owned_task_lock("refresh_vod_content", account_id)
+    if not token:
+        from apps.m3u.tasks import send_m3u_update
+
+        message = f"Task already running for account_id={account_id}."
+        try:
+            send_m3u_update(account_id, "vod_refresh", 100, status="warning", message=message)
+        except Exception:
+            logger.debug("Failed to send duplicate VOD refresh warning for account %s", account_id)
+        return message
+
+    renewer = None
+    try:
+        renewer = TaskLockRenewer("refresh_vod_content", account_id, expected_value=token)
+        renewer.start()
+        return _refresh_vod_content(account_id)
+    finally:
+        try:
+            if renewer is not None:
+                renewer.stop()
+        finally:
+            release_owned_task_lock("refresh_vod_content", account_id, token)
+
+
+def _refresh_vod_content(account_id):
     # Import here to avoid circular import
     from apps.m3u.tasks import send_m3u_update
 
-    if not acquire_task_lock("refresh_vod_content", account_id):
-        message = f"VOD refresh already running for account {account_id}"
-        logger.info(message)
-        try:
+    try:
+        account = M3UAccount.objects.select_related("user_agent").get(
+            id=account_id, is_active=True
+        )
+
+        def send_vod_progress(progress, message=None, **extra):
             send_m3u_update(
                 account_id,
                 "vod_refresh",
-                100,
-                status="warning",
+                int(max(0, min(100, progress))),
+                status="processing",
                 message=message,
-            )
-        except Exception:
-            logger.debug(
-                "Failed to send duplicate VOD refresh warning for account %s",
-                account_id,
-            )
-        return message
-
-    try:
-        with TaskLockRenewer("refresh_vod_content", account_id):
-            account = M3UAccount.objects.select_related("user_agent").get(
-                id=account_id, is_active=True
+                **extra,
             )
 
-            def send_vod_progress(progress, message=None, **extra):
-                send_m3u_update(
-                    account_id,
-                    "vod_refresh",
-                    int(max(0, min(100, progress))),
-                    status="processing",
-                    message=message,
-                    **extra,
-                )
+        if account.account_type not in (
+            M3UAccount.Types.XC,
+            M3UAccount.Types.STALKER,
+        ):
+            logger.warning(f"VOD refresh called for unsupported account {account_id}")
+            return "VOD refresh only available for XtreamCodes and Stalker accounts"
 
-            if account.account_type not in (
-                M3UAccount.Types.XC,
-                M3UAccount.Types.STALKER,
-            ):
-                logger.warning(f"VOD refresh called for unsupported account {account_id}")
-                return "VOD refresh only available for XtreamCodes and Stalker accounts"
+        logger.info(f"Starting batch VOD refresh for account {account.name}")
+        start_time = timezone.now()
+        movie_report = series_report = StalkerCatalogFetchReport()
 
-            logger.info(f"Starting batch VOD refresh for account {account.name}")
-            start_time = timezone.now()
-            movie_report = series_report = StalkerCatalogFetchReport()
+        # Send start notification
+        send_vod_progress(0, "VOD content refresh starting...")
 
-            # Send start notification
-            send_vod_progress(0, "VOD content refresh starting...")
-
-            if account.account_type == M3UAccount.Types.XC:
-                with XtreamCodesClient(
-                    account.server_url,
-                    account.username,
-                    account.password,
-                    account.get_user_agent_string()
-                ) as client:
-                    send_vod_progress(5, "Loading VOD categories...")
-
-                    category_maps = refresh_categories(account.id, client)
-                    if category_maps is None:
-                        return _abort_vod_refresh_without_categories(account)
-
-                    movie_categories, series_categories = category_maps
-
-                    logger.debug("Fetching relations for filtering category filtering")
-                    relations = { rel.category_id: rel for rel in M3UVODCategoryRelation.objects
-                        .filter(m3u_account=account)
-                        .select_related("category", "m3u_account")
-                    }
-
-                    # Refresh movies with batch processing (pass scan start time)
-                    send_vod_progress(25, "Importing movie catalog...")
-                    refresh_movies(client, account, movie_categories, relations, scan_start_time=start_time)
-
-                    # Refresh series with batch processing (pass scan start time)
-                    send_vod_progress(55, "Importing TV show catalog...")
-                    refresh_series(
-                        client,
-                        account,
-                        series_categories,
-                        relations,
-                        scan_start_time=start_time,
-                    )
-            else:
-                client = StalkerClient(
-                    server_url=account.server_url,
-                    mac=(account.custom_properties or {}).get("mac", ""),
-                    username=account.username or "",
-                    password=account.password or "",
-                    user_agent=getattr(account.user_agent, "user_agent", None),
-                    custom_properties=account.custom_properties or {},
-                )
+        if account.account_type == M3UAccount.Types.XC:
+            with XtreamCodesClient(
+                account.server_url,
+                account.username,
+                account.password,
+                account.get_user_agent_string()
+            ) as client:
                 send_vod_progress(5, "Loading VOD categories...")
-                category_maps = refresh_categories(account.id, client=client)
+
+                category_maps = refresh_categories(account.id, client)
                 if category_maps is None:
                     return _abort_vod_refresh_without_categories(account)
 
                 movie_categories, series_categories = category_maps
 
-                logger.debug("Fetching relations for Stalker VOD category filtering")
-                relations = {
-                    rel.category_id: rel
-                    for rel in M3UVODCategoryRelation.objects.filter(m3u_account=account)
+                logger.debug("Fetching relations for filtering category filtering")
+                relations = { rel.category_id: rel for rel in M3UVODCategoryRelation.objects
+                    .filter(m3u_account=account)
                     .select_related("category", "m3u_account")
                 }
 
-                send_vod_progress(20, "Importing movie catalog...")
-                movie_report = refresh_movies(
-                    client,
-                    account,
-                    movie_categories,
-                    relations,
-                    scan_start_time=start_time,
-                )
-                send_vod_progress(40, "Importing TV show catalog...")
-                series_report = refresh_series(
+                # Refresh movies with batch processing (pass scan start time)
+                send_vod_progress(25, "Importing movie catalog...")
+                refresh_movies(client, account, movie_categories, relations, scan_start_time=start_time)
+
+                # Refresh series with batch processing (pass scan start time)
+                send_vod_progress(55, "Importing TV show catalog...")
+                refresh_series(
                     client,
                     account,
                     series_categories,
                     relations,
                     scan_start_time=start_time,
-                    progress_callback=lambda completed, total: send_vod_progress(
-                        40 + round((completed / max(total, 1)) * 50),
-                        (
-                            f"Fetching TV show details and episodes... ({completed}/{total})"
-                            if total
-                            else "Fetching TV show details and episodes..."
-                        ),
-                        items_processed=completed,
-                        items_total=total,
-                    ),
                 )
-                raise_if_every_stalker_category_failed(movie_report, series_report)
-
-            # Reconcile language once per account refresh, not per batch. Relations
-            # stay pinned during the batch (see process_movie_batch /
-            # process_series_batch). Must run before cleanup_orphaned_vod_content
-            # so cleanup's orphan-deletion stays a backstop, not the primary mechanism.
-            send_vod_progress(92, "Reconciling VOD language identity...")
-            logger.info(f"Reconciling VOD language identity for account {account.name}")
-            movie_summary = reconcile_movie_language_identity(account, scan_start_time=start_time)
-            series_summary = reconcile_series_language_identity(account, scan_start_time=start_time)
-            skip_note = _language_skip_note(movie_summary, series_summary)
-
-            end_time = timezone.now()
-            duration = (end_time - start_time).total_seconds()
-
-            logger.info(
-                f"Batch VOD refresh completed for account {account.name} "
-                f"in {duration:.2f} seconds{skip_note}"
+        else:
+            client = StalkerClient(
+                server_url=account.server_url,
+                mac=(account.custom_properties or {}).get("mac", ""),
+                username=account.username or "",
+                password=account.password or "",
+                user_agent=getattr(account.user_agent, "user_agent", None),
+                custom_properties=account.custom_properties or {},
             )
+            send_vod_progress(5, "Loading VOD categories...")
+            category_maps = refresh_categories(account.id, client=client)
+            if category_maps is None:
+                return _abort_vod_refresh_without_categories(account)
 
-            if account.account_type in (
-                M3UAccount.Types.XC,
-                M3UAccount.Types.STALKER,
-            ):
-                # Cleanup orphaned VOD content after refresh (scoped to this account only)
-                send_vod_progress(95, "Finalizing VOD refresh...")
-                logger.info(f"Starting cleanup of orphaned VOD content for account {account.name}")
-                cleanup_result = cleanup_orphaned_vod_content(
-                    account_id=account_id,
-                    scan_start_time=start_time,
-                    keep_movie_relations=build_stalker_failed_category_filter(
-                        movie_report, movie_categories,
+            movie_categories, series_categories = category_maps
+
+            logger.debug("Fetching relations for Stalker VOD category filtering")
+            relations = {
+                rel.category_id: rel
+                for rel in M3UVODCategoryRelation.objects.filter(m3u_account=account)
+                .select_related("category", "m3u_account")
+            }
+
+            send_vod_progress(20, "Importing movie catalog...")
+            movie_report = refresh_movies(
+                client,
+                account,
+                movie_categories,
+                relations,
+                scan_start_time=start_time,
+            )
+            send_vod_progress(40, "Importing TV show catalog...")
+            series_report = refresh_series(
+                client,
+                account,
+                series_categories,
+                relations,
+                scan_start_time=start_time,
+                progress_callback=lambda completed, total: send_vod_progress(
+                    40 + round((completed / max(total, 1)) * 50),
+                    (
+                        f"Fetching TV show details and episodes... ({completed}/{total})"
+                        if total
+                        else "Fetching TV show details and episodes..."
                     ),
-                    keep_series_relations=build_stalker_failed_category_filter(
-                        series_report, series_categories,
-                    ),
-                )
-                logger.info(f"VOD cleanup completed: {cleanup_result}")
+                    items_processed=completed,
+                    items_total=total,
+                ),
+            )
+            raise_if_every_stalker_category_failed(movie_report, series_report)
 
-            # Send completion notification
-            completion_status = "success"
-            if account.account_type == M3UAccount.Types.STALKER:
-                movie_count = len(movie_categories)
-                series_count = len(series_categories)
-                completion_message = (
-                    f"Stalker VOD refresh completed in {duration:.2f} seconds "
-                    f"({movie_count} movie categories, {series_count} series categories)"
-                    f"{skip_note}"
-                )
-                failed_names = sorted(
-                    get_stalker_failed_category_names(movie_report, movie_categories)
-                    + get_stalker_failed_category_names(series_report, series_categories)
-                )
-                if failed_names:
-                    completion_status = "warning"
-                    completion_message += (
-                        "; kept existing content for categories that failed "
-                        f"to load: {', '.join(failed_names)}"
-                    )
-                    logger.warning(completion_message)
-            else:
-                completion_message = f"VOD refresh completed in {duration:.2f} seconds{skip_note}"
+        # Reconcile language once per account refresh, not per batch. Relations
+        # stay pinned during the batch (see process_movie_batch /
+        # process_series_batch). Must run before cleanup_orphaned_vod_content
+        # so cleanup's orphan-deletion stays a backstop, not the primary mechanism.
+        send_vod_progress(92, "Reconciling VOD language identity...")
+        logger.info(f"Reconciling VOD language identity for account {account.name}")
+        movie_summary = reconcile_movie_language_identity(account, scan_start_time=start_time)
+        series_summary = reconcile_series_language_identity(account, scan_start_time=start_time)
+        skip_note = _language_skip_note(movie_summary, series_summary)
 
-            send_m3u_update(account_id, "vod_refresh", 100, status=completion_status,
-                           message=completion_message)
+        end_time = timezone.now()
+        duration = (end_time - start_time).total_seconds()
 
-            return completion_message
+        logger.info(
+            f"Batch VOD refresh completed for account {account.name} "
+            f"in {duration:.2f} seconds{skip_note}"
+        )
+
+        if account.account_type in (
+            M3UAccount.Types.XC,
+            M3UAccount.Types.STALKER,
+        ):
+            # Cleanup orphaned VOD content after refresh (scoped to this account only)
+            send_vod_progress(95, "Finalizing VOD refresh...")
+            logger.info(f"Starting cleanup of orphaned VOD content for account {account.name}")
+            cleanup_result = cleanup_orphaned_vod_content(
+                account_id=account_id,
+                scan_start_time=start_time,
+                keep_movie_relations=build_stalker_failed_category_filter(
+                    movie_report, movie_categories,
+                ),
+                keep_series_relations=build_stalker_failed_category_filter(
+                    series_report, series_categories,
+                ),
+            )
+            logger.info(f"VOD cleanup completed: {cleanup_result}")
+
+        # Send completion notification
+        completion_status = "success"
+        if account.account_type == M3UAccount.Types.STALKER:
+            movie_count = len(movie_categories)
+            series_count = len(series_categories)
+            completion_message = (
+                f"Stalker VOD refresh completed in {duration:.2f} seconds "
+                f"({movie_count} movie categories, {series_count} series categories)"
+                f"{skip_note}"
+            )
+            failed_names = sorted(
+                get_stalker_failed_category_names(movie_report, movie_categories)
+                + get_stalker_failed_category_names(series_report, series_categories)
+            )
+            if failed_names:
+                completion_status = "warning"
+                completion_message += (
+                    "; kept existing content for categories that failed "
+                    f"to load: {', '.join(failed_names)}"
+                )
+                logger.warning(completion_message)
+        else:
+            completion_message = f"VOD refresh completed in {duration:.2f} seconds{skip_note}"
+
+        send_m3u_update(account_id, "vod_refresh", 100, status=completion_status,
+                       message=completion_message)
+
+        return completion_message
 
     except Exception as e:
         import traceback
@@ -396,14 +405,7 @@ def refresh_vod_content(account_id):
                        message=f"VOD refresh failed: {str(e)}")
 
         return f"VOD refresh failed: {str(e)}"
-    finally:
-        try:
-            release_task_lock("refresh_vod_content", account_id)
-        except Exception:
-            logger.debug(
-                "Failed to release VOD refresh lock for account %s",
-                account_id,
-            )
+
 
 def refresh_categories(account_id, client=None):
     account = M3UAccount.objects.select_related("user_agent").get(id=account_id, is_active=True)

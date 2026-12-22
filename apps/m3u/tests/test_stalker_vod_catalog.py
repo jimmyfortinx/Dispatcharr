@@ -619,7 +619,7 @@ class StalkerPhase11CategoryDiscoveryTests(TestCase):
         )
 
     @patch("apps.m3u.tasks.send_m3u_update")
-    @patch("apps.vod.tasks.acquire_task_lock", return_value=False)
+    @patch("apps.vod.tasks.acquire_owned_task_lock", return_value=None)
     def test_refresh_vod_content_skips_when_refresh_already_running(
         self,
         mock_acquire_task_lock,
@@ -629,7 +629,7 @@ class StalkerPhase11CategoryDiscoveryTests(TestCase):
 
         self.assertEqual(
             result,
-            f"VOD refresh already running for account {self.account.id}",
+            f"Task already running for account_id={self.account.id}.",
         )
         mock_acquire_task_lock.assert_called_once_with(
             "refresh_vod_content",

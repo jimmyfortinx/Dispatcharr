@@ -35,6 +35,7 @@ import requests
 import os
 import time
 from django.core.cache import cache
+from core.utils import dispatcharr_http_headers
 from core.tasks import (
     rehash_streams,
     release_rehash_locks,
@@ -267,11 +268,14 @@ class ProxySettingsViewSet(viewsets.ViewSet):
         return {
             "buffering_timeout": 15,
             "buffering_speed": 1.0,
+            "advanced_stream_analysis": True,
             "redis_chunk_ttl": 60,
             "channel_shutdown_delay": 0,
             "channel_init_grace_period": 60,
             "channel_client_wait_period": 5,
-            "new_client_behind_seconds": 5,
+            "new_client_behind_seconds": 6,
+            "init_min_buffer_seconds": 2,
+            "init_buffer_max_wait_seconds": 3,
             "connection_ready_chunks": 16,
             "min_stable_time_before_reconnect": 10,
             "stream_startup_timeout": 8,
@@ -367,8 +371,14 @@ def _perform_ip_lookup():
     country_name = None
     city = None
 
+    ip_headers = dispatcharr_http_headers(content_type=None)
+
     try:
-        r = requests.get("https://api64.ipify.org?format=json", timeout=5)
+        r = requests.get(
+            "https://api64.ipify.org?format=json",
+            headers=ip_headers,
+            timeout=5,
+        )
         r.raise_for_status()
         public_ip = r.json().get("ip")
     except requests.RequestException:
@@ -391,14 +401,22 @@ def _perform_ip_lookup():
 
     if public_ip:
         try:
-            r = requests.get(f"https://ipapi.co/{public_ip}/json/", timeout=5)
+            r = requests.get(
+                f"https://ipapi.co/{public_ip}/json/",
+                headers=ip_headers,
+                timeout=5,
+            )
             if r.status_code == requests.codes.ok:
                 geo = r.json()
                 country_code = geo.get("country_code")
                 country_name = geo.get("country_name")
                 city = geo.get("city")
             else:
-                r = requests.get("http://ip-api.com/json/", timeout=5)
+                r = requests.get(
+                    "http://ip-api.com/json/",
+                    headers=ip_headers,
+                    timeout=5,
+                )
                 if r.status_code == requests.codes.ok:
                     geo = r.json()
                     country_code = geo.get("countryCode")
@@ -435,6 +453,7 @@ def _perform_ip_lookup():
 @api_view(["GET"])
 @permission_classes([Authenticated])
 def environment(request):
+    from dispatcharr.safe_mode import safe_mode_status
     public_ip = None
     local_ip = None
     country_code = None
@@ -479,6 +498,7 @@ def environment(request):
             "ip_lookup_env_disabled": ip_lookup_env_disabled,
             "ip_lookup_pending": ip_lookup_pending,
             "env_mode": os.getenv("DISPATCHARR_ENV", "aio"),
+            **safe_mode_status(),
             "redis_tls": getattr(
                 django_settings,
                 "REDIS_TLS_STATUS",
@@ -627,8 +647,8 @@ def get_system_events(request):
         limit = min(int(request.GET.get('limit', 100)), 1000)
         offset = int(request.GET.get('offset', 0))
 
-        # Start with all events
-        events = SystemEvent.objects.all()
+        # Newest first. id breaks ties when timestamps match.
+        events = SystemEvent.objects.order_by('-timestamp', '-id')
 
         # Filter by event_type if provided
         event_type = request.GET.get('event_type')

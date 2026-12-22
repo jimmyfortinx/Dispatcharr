@@ -8,9 +8,13 @@ import time
 import gevent
 from apps.proxy.config import TSConfig as Config
 from django.db import close_old_connections
-from core.utils import log_system_event
 from ...server import ProxyServer
-from ...utils import create_ts_packet, get_logger, resolve_channel_display_name
+from ...utils import (
+    create_ts_packet,
+    get_logger,
+    log_system_event,
+    resolve_channel_display_name,
+)
 from ...redis_keys import RedisKeys
 from ...constants import ChannelMetadataField
 from ...config_helper import ConfigHelper
@@ -80,6 +84,7 @@ class StreamGenerator:
         self.bytes_sent = 0
         self.chunks_sent = 0
         self.local_index = 0
+        self._join_target = None
         self.consecutive_empty = 0
 
         # Add tracking for current transfer rate calculation
@@ -294,24 +299,27 @@ class StreamGenerator:
             logger.error(f"[{self.client_id}] No buffer found for channel {self.channel_id}")
             return False
 
-        # Client state tracking — determine start position
-        # When behind_seconds > 0, use time-based positioning to start
-        # the client that many seconds behind live.
-        # When behind_seconds == 0, start at live (buffer head).
+        # Client state tracking: start this many seconds behind the buffer
+        # head (stream time when advanced stream analysis media scores exist, else wall).
+        # behind_seconds == 0 starts at live. Stream-time joins also carry a
+        # target media clock so the first chunk can be mid-chunk trimmed.
         behind_seconds = ConfigHelper.new_client_behind_seconds()
         current_buffer_index = buffer.index
+        self._join_target = None
 
         if behind_seconds > 0:
-            time_index = buffer.find_chunk_index_by_time(behind_seconds)
+            time_index, self._join_target = buffer.resolve_join_position(
+                behind_seconds
+            )
             if time_index is not None:
                 self.local_index = max(0, time_index)
                 logger.info(
-                    f"[{self.client_id}] Time-based positioning: "
+                    f"[{self.client_id}] Behind-head positioning: "
                     f"{behind_seconds}s behind -> index {self.local_index} "
                     f"(buffer head at {current_buffer_index})"
                 )
             else:
-                # Not enough buffer for the requested time — start as far
+                # Not enough buffer for the requested depth: start as far
                 # back as possible (oldest available chunk).
                 oldest = buffer.find_oldest_available_chunk(0)
                 if oldest is not None:
@@ -322,10 +330,10 @@ class StreamGenerator:
                         f"(buffer head at {current_buffer_index})"
                     )
                 else:
-                    # No timestamp data at all — start at live
+                    # No score data at all: start at live
                     self.local_index = current_buffer_index
                     logger.info(
-                        f"[{self.client_id}] No timestamp data, starting at live: "
+                        f"[{self.client_id}] No behind-head score data, starting at live: "
                         f"index {self.local_index} (buffer head at {current_buffer_index})"
                     )
         else:
@@ -421,6 +429,7 @@ class StreamGenerator:
                 f"(buffer head at {head})"
             )
             self.local_index = resume_index
+            self._join_target = None
 
     def _record_resume_position(self, force=False):
         """Remember how far this viewer got (throttled, never moves backward)."""
@@ -466,6 +475,12 @@ class StreamGenerator:
 
             if chunks:
                 keepalive_start_time = None  # Each recovery restarts the cap independently.
+                join_target = getattr(self, "_join_target", None)
+                if chunk_indices and join_target is not None:
+                    chunks[0] = self.buffer.prepare_first_join_chunk(
+                        chunk_indices[0], chunks[0], join_target
+                    )
+                    self._join_target = None
                 yield from self._process_chunks(chunks, next_index, chunk_indices)
                 self.local_index = next_index
                 # _sent_index stays at the last chunk delivered: trailing holes
@@ -495,6 +510,7 @@ class StreamGenerator:
                             f"(skipped {skipped} chunks, buffer head at {self.buffer.index})"
                         )
                         self.local_index = new_index
+                        self._join_target = None
                     else:
                         # No chunks available at all — jump to near the buffer head
                         initial_behind = ConfigHelper.initial_behind_chunks()
@@ -505,6 +521,7 @@ class StreamGenerator:
                             f"(buffer head at {self.buffer.index})"
                         )
                         self.local_index = new_index
+                        self._join_target = None
 
                     self.consecutive_empty = 0
                     continue  # Retry immediately with the new position
@@ -774,19 +791,25 @@ class StreamGenerator:
                 try:
                     if self.channel_id in proxy_server.client_managers:
                         client_count = proxy_server.client_managers[self.channel_id].get_total_client_count()
-                        # Pool slots are global; the last client on any worker must release.
-                        # During shutdown_delay, keep the slot until coordinated stop runs.
-                        if client_count <= 1 and ConfigHelper.channel_shutdown_delay() <= 0:
-                            try:
-                                from ...url_utils import release_worker_stream
+                        # Channels with no shutdown delay release here. Previews,
+                        # and every worker during the delay, wait for coordinated stop.
+                        if client_count <= 1:
+                            from ...url_utils import (
+                                last_client_releases_slot,
+                                release_worker_stream,
+                            )
 
-                                stream_released = release_worker_stream(self.channel_id)
-                                if stream_released:
-                                    logger.debug(f"[{self.client_id}] Released stream for channel {self.channel_id}")
-                                else:
-                                    logger.warning(f"[{self.client_id}] release_stream found no keys for channel {self.channel_id}")
-                            except Exception as e:
-                                logger.error(f"[{self.client_id}] Error releasing stream for channel {self.channel_id}: {e}")
+                            if last_client_releases_slot(
+                                self.channel_id, ConfigHelper.channel_shutdown_delay()
+                            ):
+                                try:
+                                    stream_released = release_worker_stream(self.channel_id)
+                                    if stream_released:
+                                        logger.debug(f"[{self.client_id}] Released stream for channel {self.channel_id}")
+                                    else:
+                                        logger.warning(f"[{self.client_id}] release_stream found no keys for channel {self.channel_id}")
+                                except Exception as e:
+                                    logger.error(f"[{self.client_id}] Error releasing stream for channel {self.channel_id}: {e}")
                 except Exception as e:
                     logger.error(f"[{self.client_id}] Error checking stream data for release: {e}")
 

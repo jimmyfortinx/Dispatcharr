@@ -21,7 +21,7 @@ CHANNEL_ID = 'idle-channel'
 
 
 def _manager(redis_client):
-    buffer = SimpleNamespace(channel_id=CHANNEL_ID, redis_client=redis_client, stopping=False)
+    buffer = SimpleNamespace(channel_id=CHANNEL_ID, redis_client=redis_client, stopping=False, enable_media_index=Mock())
     return StreamManager(
         CHANNEL_ID, 'http://example.com/stream.ts', buffer,
         stream_id=1, worker_id='test-worker', channel_name='Idle test',

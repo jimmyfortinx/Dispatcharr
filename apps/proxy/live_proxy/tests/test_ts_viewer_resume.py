@@ -46,13 +46,14 @@ class _KV:
 
 
 class _Buffer:
-    def __init__(self, head, time_index, index_key=None):
+    def __init__(self, head, time_index, index_key=None, join_target=None):
         self.index = head
         self._time_index = time_index
+        self._join_target = join_target
         self.buffer_index_key = index_key or RedisKeys.buffer_index(CHANNEL_ID)
 
-    def find_chunk_index_by_time(self, _seconds):
-        return self._time_index
+    def resolve_join_position(self, _seconds):
+        return self._time_index, self._join_target
 
     def find_oldest_available_chunk(self, _index):
         return 0
@@ -98,9 +99,10 @@ class TsViewerResumeTests(TestCase):
     def test_reopened_request_resumes_where_the_viewer_stopped(self):
         self._previous_request_reached(38)
 
-        gen = self._start(_Buffer(head=38, time_index=0))
+        gen = self._start(_Buffer(head=38, time_index=0, join_target=1234))
 
         self.assertEqual(gen.local_index, 38)
+        self.assertIsNone(gen._join_target)
 
     def test_other_viewer_is_not_affected(self):
         self._previous_request_reached(38)

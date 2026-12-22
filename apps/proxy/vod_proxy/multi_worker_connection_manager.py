@@ -13,10 +13,10 @@ from types import SimpleNamespace
 from urllib.parse import urlparse
 from typing import Optional, Dict, Any, NamedTuple
 from django.http import StreamingHttpResponse, HttpResponse
-from core.utils import RedisClient
+from core.utils import ACCEPT_MEDIA, RedisClient
 from apps.vod.models import Movie, Episode
 from apps.m3u.models import M3UAccountProfile
-from apps.proxy.vod_proxy.utils import UNKNOWN_CLIENT
+from apps.proxy.vod_proxy.utils import UNKNOWN_CLIENT, vod_error_response
 
 logger = logging.getLogger("vod_proxy")
 
@@ -1310,7 +1310,7 @@ class MultiWorkerVODConnectionManager:
         cleanup_thread.start()
 
     def _build_provider_request_headers(self, m3u_profile, client_user_agent, request, input_headers=None):
-        headers = {}
+        headers = {"Accept": ACCEPT_MEDIA}
 
         # Use M3U account's user-agent for provider requests, not the client's user-agent.
         m3u_user_agent = m3u_profile.m3u_account.get_user_agent_string()
@@ -1323,7 +1323,7 @@ class MultiWorkerVODConnectionManager:
         else:
             logger.warning("No user-agent available (neither M3U nor client)")
 
-        important_headers = ['authorization', 'referer', 'origin', 'accept']
+        important_headers = ['authorization', 'referer', 'origin']
         for header_name in important_headers:
             django_header = f'HTTP_{header_name.upper().replace("-", "_")}'
             if hasattr(request, 'META') and django_header in request.META:
@@ -2058,7 +2058,7 @@ class MultiWorkerVODConnectionManager:
                     cleanup_session=True,
                 )
 
-            return HttpResponse(f"Streaming error: {str(e)}", status=500)
+            return vod_error_response(e)
 
     def _apply_timeshift_parameters(self, original_url, utc_start=None, utc_end=None, offset=None):
         """Apply timeshift parameters to URL"""

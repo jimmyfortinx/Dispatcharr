@@ -68,13 +68,16 @@ class BaseConfig:
             return {
                 "buffering_timeout": 15,
                 "buffering_speed": 1.0,
+                "advanced_stream_analysis": True,
                 "redis_chunk_ttl": 60,
                 "channel_shutdown_delay": 0,
                 "channel_init_grace_period": 60,
                 "channel_client_wait_period": 5,
-                "new_client_behind_seconds": 5,
                 "connection_ready_chunks": 16,
                 "min_stable_time_before_reconnect": 10,
+                "new_client_behind_seconds": 6,
+                "init_min_buffer_seconds": 2,
+                "init_buffer_max_wait_seconds": 3,
                 "stream_startup_timeout": 8,
                 "connection_timeout": 10,
                 "validate_redirect_urls": True,
@@ -116,10 +119,13 @@ class TSConfig(BaseConfig):
     """Configuration settings for TS proxy"""
 
     # Buffer settings
-    CONNECTION_READY_CHUNKS = 16  # Minimum buffered chunks required before the first client starts
     INITIAL_BEHIND_CHUNKS = 4  # How many chunks behind to start a client (4 chunks = ~1MB)
     CHUNK_BATCH_SIZE = 5       # How many chunks to fetch in one batch
-    NEW_CLIENT_BEHIND_SECONDS = 15  # Start new clients this many seconds behind live (0 = start at live)
+    NEW_CLIENT_BEHIND_SECONDS = 6  # Start new clients this many seconds behind live (0 = start at live)
+    # Advanced stream analysis init: wait for at least this much stream time before promoting.
+    INIT_MIN_BUFFER_SECONDS = 2
+    # After min is met, wait this long (wall clock) for the full New Client Buffer.
+    INIT_BUFFER_MAX_WAIT_SECONDS = 3
     KEEPALIVE_INTERVAL = 0.5   # Seconds between keepalive packets when at buffer head
     # Chunk read timeout
     CHUNK_TIMEOUT = 5        # Seconds to wait for each chunk read
@@ -180,8 +186,6 @@ class TSConfig(BaseConfig):
 
     # Stream health and recovery settings
     MAX_HEALTH_RECOVERY_ATTEMPTS = 2     # Maximum times to attempt recovery for a single stream
-    MAX_RECONNECT_ATTEMPTS = 5           # Maximum reconnects to try before switching streams
-    MIN_STABLE_TIME_BEFORE_RECONNECT = 10  # Minimum seconds a stream must be stable to reset reconnect budget
     FAILOVER_GRACE_PERIOD = 20           # Extra time (seconds) to allow for stream switching before disconnecting clients
     URL_SWITCH_TIMEOUT = 20   # Max time allowed for a stream switch operation
     MAX_KEEPALIVE_DURATION = 300         # Keepalive packets prevent _is_timeout() from firing, so without this a permanently failed stream holds clients open indefinitely.
@@ -214,6 +218,12 @@ class TSConfig(BaseConfig):
         return configured
 
     @classmethod
+    def get_advanced_stream_analysis(cls):
+        """Use MPEG-TS stream analysis instead of FFmpeg speed."""
+        settings = cls.get_proxy_settings()
+        return bool(settings.get("advanced_stream_analysis", True))
+
+    @classmethod
     def get_channel_init_grace_period(cls):
         """Max seconds to wait for initial buffer fill during channel startup."""
         settings = cls.get_proxy_settings()
@@ -241,6 +251,20 @@ class TSConfig(BaseConfig):
         """Get stable time needed to reset reconnect budget."""
         settings = cls.get_proxy_settings()
         return settings.get("min_stable_time_before_reconnect", 10)
+
+    @classmethod
+    def get_init_min_buffer_seconds(cls):
+        """Minimum stream-time seconds before advanced stream analysis channel init may promote."""
+        settings = cls.get_proxy_settings()
+        return settings.get("init_min_buffer_seconds", cls.INIT_MIN_BUFFER_SECONDS)
+
+    @classmethod
+    def get_init_buffer_max_wait_seconds(cls):
+        """Wall-clock seconds to wait for full New Client Buffer after min is met."""
+        settings = cls.get_proxy_settings()
+        return settings.get(
+            "init_buffer_max_wait_seconds", cls.INIT_BUFFER_MAX_WAIT_SECONDS
+        )
 
     @classmethod
     def get_validate_redirect_urls(cls):
