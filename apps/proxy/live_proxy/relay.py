@@ -109,7 +109,7 @@ def _text(value):
 
 _STATS_FIELDS = (
     "channel_id", "stream_id", "m3u_profile_id", "connected_at",
-    "ip_address", "user_agent", "user_id", "bytes",
+    "ip_address", "user_agent", "user_id", "bytes", "vpn_profile_id",
 )
 
 
@@ -206,7 +206,7 @@ def relay_channel_stats(redis_client, now: Callable[[], float] = time.time):
             "channel_id": channel_id,
             "state": "active",
             "url": "",
-            "stream_profile": str(profile_id) if profile_id else "",
+            "stream_profile": newest["vpn_profile_id"] or (str(profile_id) if profile_id else ""),
             "owner": None,
             "buffer_index": 0,
             "client_count": len(clients),

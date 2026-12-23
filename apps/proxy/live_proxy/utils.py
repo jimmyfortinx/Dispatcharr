@@ -182,7 +182,7 @@ def signal_process_tree(pid, sig):
         pass
 
 
-def posix_spawn_proc(cmd):
+def posix_spawn_proc(cmd, *, new_session=True):
     """
     Spawn a subprocess using os.posix_spawn() with stdin, stdout, and stderr piped.
 
@@ -192,7 +192,7 @@ def posix_spawn_proc(cmd):
     from a hub greenlet or a threadpool thread.  os.posix_spawn() is explicitly
     defined by POSIX to not call pthread_atfork handlers.
 
-    The child is started in a new session (setsid=True) so kill()/terminate()
+    By default the child starts a new session (setsid=True) so kill()/terminate()
     can signal the whole process group and reap multi-process stream profiles.
     """
     import os
@@ -218,7 +218,7 @@ def posix_spawn_proc(cmd):
                 (os.POSIX_SPAWN_CLOSE, stdout_w),
                 (os.POSIX_SPAWN_CLOSE, stderr_w),
             ],
-            setsid=True,
+            **({"setsid": True} if new_session else {}),
         )
 
         # Parent ends must be nonblocking: greenlets select then read/write, and

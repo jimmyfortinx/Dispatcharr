@@ -1,6 +1,13 @@
 # Define the upstream base image before any FROM.
 ARG BASE_IMAGE=ghcr.io/dispatcharr/dispatcharr:base
 
+# Native MPEG-TS transport. No Go runtime or compiler in the final image.
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS vpn-builder
+ARG TARGETARCH
+WORKDIR /src
+COPY docker/vpn-redirect/*.go ./
+RUN go test *.go && CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -o /vpn-redirect main.go
+
 # --- Build frontend ---
 
 FROM node:24 AS frontend-builder
@@ -24,6 +31,7 @@ WORKDIR /app
 
 # Copy application code
 COPY . /app
+COPY --from=vpn-builder /vpn-redirect /usr/local/bin/vpn-redirect
 # Copy nginx configuration
 COPY ./docker/nginx.conf /etc/nginx/sites-enabled/default
 # Fix line endings and make entrypoint scripts executable

@@ -679,7 +679,7 @@ const StreamConnectionCard = ({
                 <Tooltip
                   label={
                     channel.relay
-                      ? 'Relay: each viewer has its own provider connection'
+                      ? 'Each viewer has a separate provider connection'
                       : 'Switch to another stream source'
                   }
                 >

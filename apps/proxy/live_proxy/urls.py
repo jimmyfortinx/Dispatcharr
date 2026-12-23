@@ -1,9 +1,10 @@
 from django.urls import path
-from . import views
+from . import views, vpn_redirect
 
 app_name = 'live_proxy'
 
 urlpatterns = [
+    path("vpn/<slug:token>.ts", vpn_redirect.playback, name="vpn_playback"),
     path('stream/<str:channel_id>', views.stream_ts, name='stream'),
     path('redirect/<str:channel_id>', views.stream_ts_redirect, name='redirect_stream'),
     path('change_stream/<str:channel_id>', views.change_stream, name='change_stream'),

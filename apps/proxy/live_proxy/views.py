@@ -22,7 +22,7 @@ from apps.channels.access import channels_queryset_for_user
 from apps.channels.models import Channel, Stream
 from apps.accounts.models import User
 from apps.accounts.xc_auth import authorize_xc_client
-from core.models import CoreSettings, PROXY_PROFILE_NAME, StreamProfile, is_relay_profile
+from core.models import CoreSettings, PROXY_PROFILE_NAME, StreamProfile, is_relay_profile, is_vpn_redirect_profile
 from . import relay
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
@@ -674,6 +674,16 @@ def _stream_ts_impl(
                     f"[{client_id}] Client connected with user agent: {client_user_agent}"
                 )
                 break
+
+        if isinstance(channel, Channel) and is_vpn_redirect_profile(stream_profile):
+            from . import vpn_redirect
+
+            # A forced redirect must never expose the provider URL for this profile.
+            force_redirect = False
+            if _resolve_output_format(user, force_output_format, request) == "mpegts":
+                return vpn_redirect.mint(
+                    channel, client_id, user, client_ip, client_user_agent, proxy_server.redis_client
+                )
 
         # Relay: a private upstream connection passed through as received. Only
         # for plain MPEG-TS; an HLS/fMP4 request uses the regular proxy, which
