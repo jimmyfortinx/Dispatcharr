@@ -14,10 +14,15 @@ from apps.proxy.live_proxy.tests.test_relay import FakeRedis
 from core.models import StreamProfile, is_vpn_redirect_profile
 
 
+class RetryRedis(FakeRedis):
+    def getdel(self, key):
+        return self.data.pop(key, None)
+
+
 class VPNRedirectTests(SimpleTestCase):
     def setUp(self):
         self.factory = RequestFactory()
-        self.redis = FakeRedis()
+        self.redis = RetryRedis()
         self.redis.lock = MagicMock()
         self.lease = self.redis.lock.return_value
         self.lease.acquire.return_value = True
@@ -25,8 +30,16 @@ class VPNRedirectTests(SimpleTestCase):
         self.channel.get_stream_profile.return_value = StreamProfile(
             pk=9, name="VPN Redirect", locked=True
         )
-        self.profile = SimpleNamespace(id=63)
-        self.stream = SimpleNamespace(id=123)
+        self.profile = SimpleNamespace(id=63, search_pattern="", replace_pattern="")
+        self.account = SimpleNamespace(
+            pk=4,
+            account_type="STALKER",
+            server_url="http://portal",
+            custom_properties={"mac": "device-a"},
+        )
+        self.stream = SimpleNamespace(
+            id=123, m3u_account=self.account, custom_properties={"cmd": "channel1"}
+        )
         self.mock(
             vpn.ProxyServer, "get_instance", SimpleNamespace(redis_client=self.redis)
         )
@@ -45,7 +58,7 @@ class VPNRedirectTests(SimpleTestCase):
         self.reserve = self.mock(vpn, "reserve_profile_slot", (True, 1, None))
         self.release = self.mock(vpn, "release_profile_slot")
         self.launch = self.mock(vpn, "_launch")
-        self.watch = self.mock(vpn, "_watch")
+        self.watch = self.mock(vpn, "_watch", True)
 
     def mock(self, obj, name, *args):
         p = patch.object(obj, name)
@@ -71,6 +84,72 @@ class VPNRedirectTests(SimpleTestCase):
         response = vpn.playback(method("/", REMOTE_ADDR=ip), token)
         gevent.sleep(0)
         return response
+
+    def retry(self, ip="127.0.0.1", agent="Player", user=None):
+        response = vpn.mint(self.channel, "retry", user, ip, agent, self.redis)
+        self.assertEqual(response.status_code, 302)
+        return response.url.split("/")[-1].split(".")[0]
+
+    def test_original_url_reclaims_ended_session_once(self):
+        token = self.mint()
+        self.play(token)
+        [key] = self.redis.scan_iter("vpn:retry:*")
+        self.assertNotIn("device-a", key)
+        self.assertEqual(self.redis.ttl[key], 10)
+        self.redis.data[key] = token.encode()
+        self.assertEqual(self.retry(), token)
+        self.resolve.assert_called_once()
+        self.assertNotEqual(self.retry(), token)
+        self.assertEqual(self.resolve.call_count, 2)
+        self.play(token)
+        self.assertEqual(self.retry(), token)
+        self.assertEqual(self.release.call_count, 2)
+
+    def test_stale_session_and_expired_claim_resolve_again(self):
+        token = self.mint()
+        self.play(token)
+        self.redis.delete("vpn:session:" + token)
+        new = self.retry()
+        self.assertNotEqual(new, token)
+        self.play(new)
+        self.redis.delete(*self.redis.scan_iter("vpn:retry:*"))
+        self.assertNotEqual(self.retry(), new)
+
+    def test_failed_reuse_forces_new_link_on_next_channel_request(self):
+        token = self.mint()
+        self.play(token)
+        self.assertEqual(self.retry(), token)
+        self.watch.return_value = False
+        self.play(token)
+        self.assertEqual(self.play(token).status_code, 410)
+        self.assertNotEqual(self.retry(), token)
+        self.assertEqual(self.resolve.call_count, 2)
+
+    def test_reuse_scoped_to_player_account_and_source(self):
+        token = self.mint()
+        self.play(token)
+        self.assertNotEqual(self.retry(ip="10.0.0.1"), token)
+        self.assertNotEqual(self.retry(agent="Other"), token)
+        self.assertNotEqual(self.retry(user=SimpleNamespace(pk=7)), token)
+        self.account.custom_properties["mac"] = "device-b"
+        self.assertNotEqual(self.retry(), token)
+        self.account.custom_properties["mac"] = "device-a"
+        self.stream.id = 124
+        self.assertNotEqual(self.retry(), token)
+        self.stream.id = 123
+        self.profile.id = 64
+        self.assertNotEqual(self.retry(), token)
+        self.profile.id = 63
+        self.assertEqual(self.retry(), token)
+
+    def test_no_reuse_before_player_leaves_or_for_other_providers(self):
+        token = self.mint()
+        self.assertNotEqual(self.retry(), token)
+        self.account.account_type = "XC"
+        other = self.retry()
+        self.play(other)
+        self.assertNotEqual(self.retry(), other)
+        self.assertFalse(list(self.redis.scan_iter("vpn:retry:*")))
 
     def test_locked_only(self):
         self.assertFalse(is_vpn_redirect_profile(StreamProfile(name="VPN Redirect")))

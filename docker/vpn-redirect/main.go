@@ -186,10 +186,6 @@ func stream(w http.ResponseWriter, r *http.Request, g grant, client *http.Client
 			log.Printf("first_byte=%.3fs", time.Since(m.started).Seconds())
 		}
 		m.read(wait, n)
-		if time.Now().After(nextReport) {
-			fmt.Fprintf(os.Stderr, "bytes=%d\n", m.total)
-			nextReport = time.Now().Add(5 * time.Second)
-		}
 		if n > 0 {
 			start := time.Now()
 			_, err = w.Write(buf[:n])
@@ -200,6 +196,12 @@ func stream(w http.ResponseWriter, r *http.Request, g grant, client *http.Client
 			if err != nil {
 				reason = "downstream_write_error"
 				return
+			}
+			// A short stream can end before the first periodic report.
+			// Dispatcharr only reuses links after a successful downstream write.
+			if m.total == int64(n) || time.Now().After(nextReport) {
+				fmt.Fprintf(os.Stderr, "bytes=%d\n", m.total)
+				nextReport = time.Now().Add(5 * time.Second)
 			}
 		}
 		if readErr != nil {
