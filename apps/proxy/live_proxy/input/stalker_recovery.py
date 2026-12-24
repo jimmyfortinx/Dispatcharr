@@ -1,7 +1,7 @@
 """Bounded same-source recovery for Stalker MPEG-TS inputs."""
 
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
 from apps.proxy.ts_psi import TS_PACKET_SIZE
 
@@ -14,9 +14,13 @@ class StalkerRecovery:
     MAX_RETRIES = 2
     RECOVERY_SECONDS = 20.0
     HISTORY_SIZE = 8192
+    SILENCE_SECONDS = 5.0
+    GAP_MARGIN_SECONDS = 1.5
 
     def __init__(self):
         self._recent = OrderedDict()
+        self._burst_gaps = deque(maxlen=8)
+        self.silence_seconds = self.SILENCE_SECONDS
         self.clear_budget()
         self.opened()
 
@@ -28,6 +32,7 @@ class StalkerRecovery:
         # Preserve fingerprints and the deadline across same-stream retries.
         self._probe = VideoReplayProbe()
         self._edge = None
+        self._last_packet_at = None
         self.seconds = 0.0
 
     @property
@@ -53,6 +58,17 @@ class StalkerRecovery:
 
     def feed(self, packets):
         """Consume packet-aligned reads. A PES may span several socket reads."""
+        now = time.monotonic()
+        # Only learn pauses that ended with data on the very same socket.
+        # Keep the cadence across opens, but exclude time spent reconnecting.
+        if self._last_packet_at is not None:
+            gap = now - self._last_packet_at
+            if gap >= 1.0:
+                self._burst_gaps.append(gap)
+                self.silence_seconds = max(
+                    self.SILENCE_SECONDS, max(self._burst_gaps) + self.GAP_MARGIN_SECONDS
+                )
+        self._last_packet_at = now
         before = self.seconds
         probe = self._probe
         for pos in range(0, len(packets) - TS_PACKET_SIZE + 1, TS_PACKET_SIZE):
@@ -61,13 +77,11 @@ class StalkerRecovery:
                 self._picture(*sample)
 
         fresh = self.seconds - before
-        if self.deadline is not None and fresh > 0:
-            now = time.monotonic()
-            if now < self.deadline:
-                # A burst can cover a later quiet period. Advance both clocks
-                # equally so the remaining retry budget can never increase.
-                self._playable_until = max(self._playable_until, now) + fresh
-                self.deadline += fresh
+        if self.deadline is not None and fresh > 0 and now < self.deadline:
+            # A burst can cover a later quiet period. Advance both clocks
+            # equally so the remaining retry budget can never increase.
+            self._playable_until = max(self._playable_until, now) + fresh
+            self.deadline += fresh
 
     def _picture(self, fingerprint, pts):
         # Do not credit repeated footage, even if its timestamps were rewritten.

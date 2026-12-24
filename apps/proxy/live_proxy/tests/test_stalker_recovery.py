@@ -1,7 +1,7 @@
 """Regression tests for bursty Stalker inputs and bounded provider failover."""
 
 import time
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import gevent
 from django.test import SimpleTestCase
@@ -37,6 +37,57 @@ def manager():
 
 
 class StalkerRecoveryTests(SimpleTestCase):
+    def _timeout(self, sm, configured=5):
+        sm.socket = Mock(spec=["fileno", "closed"], closed=False)
+        sm.socket.fileno.return_value = 123
+        with (
+            patch("select.select", return_value=([], [], [])) as select,
+            patch(
+                "apps.proxy.live_proxy.input.manager.ConfigHelper.chunk_timeout",
+                return_value=configured,
+            ),
+        ):
+            self.assertFalse(sm.fetch_chunk())
+        return select.call_args.args[3]
+
+    def test_stable_stream_needs_two_short_reads_before_reconnecting(self):
+        sm = manager()
+        sm.consecutive_read_timeouts = 0
+        sm._on_packets_received(burst(0))
+        self.assertEqual(self._timeout(sm), 2.5)
+        self.assertFalse(sm._should_trigger_fast_reconnect())
+        self.assertEqual(self._timeout(sm), 2.5)
+        self.assertTrue(sm._should_trigger_fast_reconnect())
+        self.assertEqual(self._timeout(sm, configured=1), 1)
+
+    def test_keep_normal_wait_for_short_recovery_replay_and_non_stalker(self):
+        sm = manager()
+        sm._on_packets_received(burst(0))
+        sm._stalker_recovery.opened()
+        sm._on_packets_received(burst(100))
+        self.assertEqual(self._timeout(sm), 5)
+        sm._on_packets_received(burst(130, count=6, offset=125))
+        self.assertEqual(self._timeout(sm), 5)
+        sm._stalker_recovery = None
+        self.assertEqual(self._timeout(sm), 5)
+
+    @patch("apps.proxy.live_proxy.input.stalker_recovery.time")
+    def test_recent_burst_gaps_get_margin_but_offline_time_does_not_count(self, clock):
+        sm = manager()
+        clock.monotonic.return_value = 100
+        sm._on_packets_received(burst(0))
+        clock.monotonic.return_value = 104.5
+        sm._on_packets_received(burst(30, count=1, offset=120))
+        self.assertEqual(self._timeout(sm), 3)
+        sm._stalker_recovery.opened()
+        clock.monotonic.return_value = 124.5
+        sm._on_packets_received(burst(31, count=15, offset=130))
+        self.assertEqual(self._timeout(sm), 3)
+        for i in range(8):
+            clock.monotonic.return_value += 1.5
+            sm._on_packets_received(burst(46 + i, count=1, offset=190 + i * 4))
+        self.assertEqual(self._timeout(sm), 2.5)
+
     @patch("apps.proxy.live_proxy.input.stalker_recovery.time")
     def test_short_resumption_preserves_time_for_second_retry(self, clock):
         clock.monotonic.return_value = 100

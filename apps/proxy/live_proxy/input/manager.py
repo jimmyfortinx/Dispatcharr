@@ -2952,6 +2952,14 @@ class StreamManager:
                     if not self.running:
                         break
                     if self._should_trigger_fast_reconnect():
+                        if self._prefer_same_stream():
+                            logger.info(
+                                "Stalker silence for channel %s: %.3fs without data, "
+                                "%.2fs per read, %.3fs fresh video",
+                                self.channel_id, time.time() - self.last_data_time,
+                                self.last_transport_failure.get("details", {}).get("chunk_timeout", 0),
+                                self._stalker_recovery.seconds,
+                            )
                         self._record_transport_failure(
                             "consecutive_read_timeouts",
                             consecutive_read_timeouts=self.consecutive_read_timeouts,
@@ -3763,6 +3771,13 @@ class StreamManager:
             # without sitting through a full chunk timeout past the deadline.
             chunk_timeout = ConfigHelper.chunk_timeout()
             recovery = self._stalker_recovery
+            if (recovery and recovery.seconds > 0 and recovery.seconds >= self._stable_connection_threshold
+                    and not self._connection_is_awaiting_data()):
+                # Preserve consecutive-read confirmation. Short resumptions,
+                # replays and initial tuning still get the usual grace period.
+                chunk_timeout = min(
+                    chunk_timeout, recovery.silence_seconds / max(1, self.fast_reconnect_timeout_threshold)
+                )
             if (recovery and recovery.deadline is not None
                     and recovery.seconds < self._stable_connection_threshold):
                 # Only charge time without new playable video. Stable inputs
