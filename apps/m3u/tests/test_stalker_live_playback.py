@@ -10,6 +10,7 @@ from apps.m3u.stalker import (
     DEFAULT_USER_AGENT,
     StalkerClient,
     StalkerError,
+    StalkerHandshakeError,
     StalkerMalformedLinkError,
     StalkerRecoverableError,
 )
@@ -303,6 +304,81 @@ class StalkerPhase5PreviewTests(TestCase):
             "http://portal.example.com/stalker_portal/portal.php",
             "stale",
         )
+
+    def test_recovery_handshake_retries_transport_once_then_reuses_the_new_token(self):
+        portal = "http://portal.example.com/portal.php"
+        client = StalkerClient(server_url=portal, mac="00:1A:79:00:00:40")
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b'{"js":{"token":"refreshed"}}'
+        with (
+            patch.object(requests.Session, "request", autospec=True,
+                         side_effect=[requests.ReadTimeout(), response]) as request,
+            patch.object(client, "_authenticate_portal") as auth,
+        ):
+            client.prepare_authenticated_session(portal, reconnect=True)
+            client.prepare_authenticated_session(portal, reconnect=True)
+        self.assertEqual(client.token, "refreshed")
+        self.assertEqual(client._prepared_portal_url, portal)
+        auth.assert_called_once()
+        first, second = request.call_args_list
+        self.assertIsNot(first.args[0], second.args[0])
+        for call in (first, second):
+            self.assertEqual(call.kwargs["timeout"], 2.5)
+            self.assertEqual(call.args[0].get_adapter(portal).max_retries.total, 0)
+
+    def test_slow_auth_cannot_publish_a_partial_session_or_reset_the_deadline(self):
+        portal = "http://portal.example.com/portal.php"
+        client = StalkerClient(server_url=portal, mac="00:1A:79:00:00:40")
+        original = client.token
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b'{"js":{"token":"incomplete"}}'
+        with (
+            patch("apps.m3u.stalker.RECONNECT_AUTH_ATTEMPT_SECONDS", 0.03),
+            patch.object(requests.Session, "request", return_value=response) as request,
+            patch.object(client, "_authenticate_portal", side_effect=lambda url: gevent.sleep(1)),
+        ):
+            with self.assertRaises(StalkerHandshakeError):
+                client.resolve_playback_url(portal, {"cmd": "live"}, reconnect=True)
+            self.assertEqual(request.call_count, 2)
+            with self.assertRaises(gevent.Timeout), gevent.Timeout(0.005):
+                client.prepare_authenticated_session(portal, reconnect=True)
+            self.assertEqual(request.call_count, 3)
+        self.assertIsNone(client._prepared_portal_url)
+        self.assertEqual(client.token, original)
+
+    def test_recovery_preserves_handshake_refusal_without_retry(self):
+        portal = "http://portal.example.com/portal.php"
+        client = StalkerClient(server_url=portal, mac="00:1A:79:00:00:40")
+        response = requests.Response()
+        response.status_code = 403
+        with (
+            patch.object(requests.Session, "request", return_value=response) as request,
+            self.assertRaises(StalkerHandshakeError) as error,
+        ):
+            client.resolve_playback_url(portal, {"cmd": "live"}, reconnect=True)
+        request.assert_called_once()
+        self.assertEqual(error.exception.status_code, 403)
+
+    def test_expired_startup_session_is_renewed_once_for_subsequent_retries(self):
+        portal = "http://portal.example.com/portal.php"
+        client = StalkerClient(server_url=portal, mac="00:1A:79:00:00:40")
+        client._prepared_portal_url = portal
+        client.token = "expired"
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b'{"js":{"token":"renewed"}}'
+        with (
+            patch.object(requests.Session, "request", return_value=response) as handshake,
+            patch.object(client, "_authenticate_portal"),
+            patch.object(client, "watchdog_update"),
+            patch.object(client, "create_link", side_effect=[StalkerRecoverableError("401"), "a", "b"]),
+        ):
+            for link in ("a", "b"):
+                self.assertEqual(client.resolve_playback_url(portal, {"cmd": "live"}, reconnect=True), link)
+                self.assertEqual(client.token, "renewed")
+        handshake.assert_called_once()
 
     def test_reconnect_retries_a_reset_on_a_new_socket_with_the_same_token(self):
         portal = "http://portal.example.com/portal.php"

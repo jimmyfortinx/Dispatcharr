@@ -3,6 +3,7 @@ import json
 import logging
 import re
 import time
+from copy import copy
 from datetime import date, datetime, time as dt_time, timezone as dt_timezone
 from dataclasses import dataclass
 from secrets import token_hex
@@ -41,6 +42,7 @@ DEFAULT_USER_AGENT = (
 
 RECONNECT_WATCHDOG_SECONDS = 1.0
 RECONNECT_LINK_ATTEMPT_SECONDS = 2.0
+RECONNECT_AUTH_ATTEMPT_SECONDS = 2.5
 
 # How many times create_link is asked before a malformed link is rejected,
 # and how long those retries may take in total.
@@ -929,23 +931,68 @@ class StalkerClient:
         )
         return items
 
-    def prepare_authenticated_session(self, portal_url, force=False):
+    def prepare_authenticated_session(self, portal_url, force=False, *, reconnect=False):
         if force:
             self._prepared_portal_url = None
         if (
             self._prepared_portal_url == portal_url
             and self.token
         ):
+            if reconnect:
+                logger.info("Stalker session reused for live recovery")
             return
+
+        if reconnect:
+            return self._authenticate_for_recovery(portal_url)
 
         self.handshake(portal_url)
         self._authenticate_portal(portal_url)
         self._prepared_portal_url = portal_url
 
+    def _authenticate_for_recovery(self, portal_url):
+        """Bound handshake and portal authentication together on a fresh socket."""
+        self._prepared_portal_url = None
+        limit = min(self.timeout, RECONNECT_AUTH_ATTEMPT_SECONDS)
+        for attempt in (1, 2):
+            started = time.monotonic()
+            outcome = "deadline"
+            try:
+                # A partial handshake must not replace a working token. The
+                # default requests adapter does not retry behind our back.
+                candidate = copy(self)
+                with requests.Session() as session, gevent.Timeout(limit, False):
+                    session.trust_env = self.session.trust_env
+                    session.cookies = self.session.cookies.copy()
+                    candidate.session = session
+                    candidate.timeout = limit
+                    candidate.prepare_authenticated_session(portal_url)
+                    self.session.cookies.update(session.cookies)
+                    self.token = candidate.token
+                    self.last_auth_mode = candidate.last_auth_mode
+                    self._prepared_portal_url = portal_url
+                    outcome = "success"
+                    return
+            except StalkerError as exc:
+                if not isinstance(exc.__cause__, (requests.ConnectionError, requests.Timeout)):
+                    outcome = "portal error"
+                    if isinstance(exc, StalkerHandshakeError):
+                        raise
+                    raise StalkerHandshakeError("Portal rejected live authentication.") from exc
+                outcome = type(exc.__cause__).__name__
+            finally:
+                logger.info(
+                    "Stalker recovery authentication attempt %d: %s in %.3fs",
+                    attempt, outcome, time.monotonic() - started,
+                )
+        raise StalkerHandshakeError("Stalker live recovery budget exhausted.")
+
     def prepare_playback_session(self, portal_url, force=False, *, reconnect=False):
         if force:
             self._prepared_portal_url = None
-        self.prepare_authenticated_session(portal_url)
+        if reconnect:
+            self.prepare_authenticated_session(portal_url, reconnect=True)
+        else:
+            self.prepare_authenticated_session(portal_url)
         try:
             if reconnect:
                 # The normal adapter retries reads. Keep the optional check
@@ -1218,6 +1265,9 @@ class StalkerClient:
         except StalkerMalformedLinkError:
             raise
         except StalkerError as exc:
+            if reconnect and isinstance(exc, StalkerHandshakeError):
+                # Authentication has already exhausted its own retry policy.
+                raise
             if not self._should_retry_playback_resolution(exc):
                 raise
 
@@ -1229,7 +1279,7 @@ class StalkerClient:
             self._prepared_portal_url = None
             if reconnect:
                 # Re-authentication must not repeat the optional check.
-                self.prepare_authenticated_session(portal_url)
+                self.prepare_authenticated_session(portal_url, reconnect=True)
             else:
                 self.prepare_playback_session(portal_url)
             return self._resolve_playback_url_once(portal_url, channel_metadata, allow_malformed, reconnect)

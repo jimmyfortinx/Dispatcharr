@@ -108,6 +108,7 @@ def _obtain_stream_with_retries(
     override_stream_profile_id=None,
     allow_stream_fallback=True,
     keep_alive=None,
+    stalker_client_cache=None,
 ):
     """Call generate_stream_url, retrying when the failure is connection limits.
 
@@ -140,7 +141,8 @@ def _obtain_stream_with_retries(
     attempt = 0
     should_retry = True
     start_state = (
-        StreamStartState(keep_alive=keep_alive) if allow_stream_fallback else None
+        StreamStartState(keep_alive=keep_alive, stalker_client_cache=stalker_client_cache)
+        if allow_stream_fallback else None
     )
     url_kwargs = (
         {"start_state": start_state}
@@ -881,6 +883,7 @@ def _stream_ts_impl(
 
             if perform_setup:
                 try:
+                    stalker_client_cache = {}
                     (
                         stream_url,
                         stream_user_agent,
@@ -901,6 +904,7 @@ def _stream_ts_impl(
                         # Trying further streams takes time: keep the startup
                         # ownership lease alive meanwhile.
                         keep_alive=lambda: proxy_server.extend_ownership(channel_id),
+                        stalker_client_cache=stalker_client_cache,
                     )
 
                     if stream_url is None:
@@ -973,6 +977,7 @@ def _stream_ts_impl(
                         stream_id,
                         m3u_profile_id,
                         channel_name=channel_display_name,
+                        stalker_client_cache=stalker_client_cache,
                     )
 
                     if not success:

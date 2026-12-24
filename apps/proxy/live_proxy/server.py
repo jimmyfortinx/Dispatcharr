@@ -574,6 +574,7 @@ class ProxyServer:
         stream_id=None,
         channel_name=None,
         stream_name=None,
+        stalker_client_cache=None,
     ):
         """Initialize a channel without redundant active key"""
         try:
@@ -818,6 +819,7 @@ class ProxyServer:
                 stream_id=channel_stream_id,  # Pass stream ID to the manager
                 worker_id=self.worker_id,  # Pass worker_id explicitly to eliminate circular dependency
                 channel_name=channel_name,
+                stalker_client_cache=stalker_client_cache,
             )
             logger.info(f"Created StreamManager for channel {channel_id} with stream ID {channel_stream_id}")
             self.stream_managers[channel_id] = stream_manager

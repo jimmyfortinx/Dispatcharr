@@ -731,6 +731,7 @@ class StalkerPhase9DvrTests(TestCase):
             self.stream.id,
             self.account_profile.id,
             channel_name=self.channel.name,
+            stalker_client_cache=start_state.stalker_client_cache,
         )
         proxy_server.client_managers[channel_id].add_client.assert_called_once()
 

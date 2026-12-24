@@ -52,7 +52,7 @@ class FailoverProfileSelectionTests(SimpleTestCase):
         }
 
         self.assertTrue(sm._try_next_stream())
-        mock_info.assert_called_once_with("test-channel", 200, 7, stalker_client_cache=None)
+        mock_info.assert_called_once_with("test-channel", 200, 7, stalker_client_cache=None, reconnect=True)
         self.assertEqual(mock_update.call_args.args[:3], ("http://second-login", 200, 7))
 
 

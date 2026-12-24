@@ -329,6 +329,9 @@ class StreamTsClientRegistrationTests(SimpleTestCase):
         self.assertIsInstance(response, StreamingHttpResponse)
         mock_resolve_output_profile.assert_called_once()
         mock_resolve_output_format.assert_called_once()
+        cache = mock_generate_stream_url.call_args.kwargs["start_state"].stalker_client_cache
+        self.assertIsInstance(cache, dict)
+        self.assertIs(_mock_initialize.call_args.kwargs["stalker_client_cache"], cache)
         client_manager.add_client.assert_called_once()
 
     @patch("apps.proxy.live_proxy.views.close_old_connections")

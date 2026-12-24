@@ -385,6 +385,8 @@ class StreamStartState:
     started: float = field(default_factory=lambda: time.monotonic())
     # Renews the startup ownership lease; returns False when it was lost.
     keep_alive: Optional[Callable[[], bool]] = None
+    # Local to the owner starting this channel. Never serialize portal clients.
+    stalker_client_cache: dict | None = field(default=None, repr=False)
 
 
 def _resolve_channel_assignment(
@@ -395,6 +397,7 @@ def _resolve_channel_assignment(
     slot_reserved,
     allowed_m3u_profiles,
     override_stream_profile_id,
+    stalker_client_cache=None,
 ):
     """Resolve the playback URL of the stream that get_stream() assigned.
 
@@ -422,7 +425,9 @@ def _resolve_channel_assignment(
         m3u_account = m3u_profile.m3u_account
 
         # Get the appropriate user agent
-        stream_context = _resolve_live_stream_context(stream, allow_malformed_link=True)
+        stream_context = _resolve_live_stream_context(
+            stream, stalker_client_cache=stalker_client_cache, allow_malformed_link=True
+        )
         stream_user_agent = stream_context.get('user_agent')
         if stream_user_agent is None:
             stream_user_agent = m3u_account.get_user_agent_string()
@@ -538,7 +543,10 @@ def generate_stream_url(
 
                 # Cold start: a malformed Stalker link is still better than a
                 # 503 here; the stream manager retries and refreshes it.
-                stream_context = _resolve_live_stream_context(stream, allow_malformed_link=True)
+                stream_context = _resolve_live_stream_context(
+                    stream, allow_malformed_link=True,
+                    stalker_client_cache=start_state.stalker_client_cache if start_state else None,
+                )
                 stream_user_agent = stream_context.get('user_agent')
                 if stream_user_agent is None:
                     stream_user_agent = m3u_account.get_user_agent_string()
@@ -669,6 +677,7 @@ def generate_stream_url(
                 slot_reserved,
                 allowed_m3u_profiles,
                 override_stream_profile_id,
+                state.stalker_client_cache,
             )
             if result[0] is not None:
                 return result
@@ -764,7 +773,7 @@ def get_stream_info_for_switch(
     Args:
         channel_id: The UUID of the channel
         target_stream_id: Optional specific stream ID to switch to
-        reconnect: Use the short watchdog check for a same-stream retry.
+        reconnect: Use bounded portal requests during live recovery and failover.
         stalker_client_cache: Optional dict, owned by the caller, used to reuse
             an already-authenticated StalkerClient across repeated calls (e.g.
             connection retries for the same channel) instead of re-handshaking

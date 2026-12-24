@@ -77,6 +77,7 @@ class StreamManager:
         stream_id=None,
         worker_id=None,
         channel_name=None,
+        stalker_client_cache=None,
     ):
         # Basic properties
         self.channel_id = channel_id
@@ -245,7 +246,7 @@ class StreamManager:
         # Reused across retries within this channel's connection lifetime so a
         # Stalker portal session isn't re-authenticated from scratch on every
         # retry (see url_utils._resolve_live_stream_context).
-        self._stalker_client_cache = {}
+        self._stalker_client_cache = stalker_client_cache if stalker_client_cache is not None else {}
 
         # Reconnect diagnostics
         self.last_transport_failure = None
@@ -4259,6 +4260,7 @@ class StreamManager:
                     stream_id,
                     profile_id,
                     stalker_client_cache=getattr(self, "_stalker_client_cache", None),
+                    reconnect=True,
                 )
 
                 if 'error' in stream_info or not stream_info.get('url'):

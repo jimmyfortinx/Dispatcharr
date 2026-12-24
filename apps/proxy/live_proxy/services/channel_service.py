@@ -295,6 +295,7 @@ class ChannelService:
         m3u_profile_id=None,
         channel_name=None,
         stream_name=None,
+        stalker_client_cache=None,
     ):
         """
         Initialize a channel with the given parameters.
@@ -372,6 +373,7 @@ class ChannelService:
                 stream_id=stream_id,
                 channel_name=channel_name,
                 stream_name=stream_name,
+                stalker_client_cache=stalker_client_cache,
             )
 
             # Store additional metadata if initialization was successful

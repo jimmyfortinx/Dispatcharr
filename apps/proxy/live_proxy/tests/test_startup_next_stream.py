@@ -11,8 +11,12 @@ from django.test import TestCase
 
 from apps.channels.models import Channel, ChannelStream, Stream
 from apps.m3u.models import M3UAccount, M3UAccountProfile
-from apps.m3u.stalker import StalkerError
-from apps.proxy.live_proxy.url_utils import StreamStartState, generate_stream_url
+from apps.m3u.stalker import StalkerClient, StalkerError
+from apps.proxy.live_proxy.url_utils import (
+    StreamStartState,
+    generate_stream_url,
+    get_stream_info_for_switch,
+)
 from core.models import PROXY_PROFILE_NAME, StreamProfile
 
 
@@ -62,6 +66,29 @@ class StartupTriesNextStreamTests(TestCase):
         return self.enterContext(patch(
             "apps.proxy.live_proxy.url_utils._resolve_live_stream_context", side_effect=resolve,
         ))
+
+    def test_owner_reuses_startup_session_on_first_retry_and_after_failover(self):
+        cache = {}
+        state = StreamStartState(stalker_client_cache=cache)
+        channel_id = str(self.channel.uuid)
+        with (
+            patch.object(Channel, "get_stream", return_value=self._assign_in_order()),
+            patch.object(StalkerClient, "handshake") as handshake,
+            patch.object(StalkerClient, "_authenticate_portal"),
+            patch.object(StalkerClient, "watchdog_update"),
+            patch.object(StalkerClient, "create_link", return_value="http://media.example.com/live.ts"),
+        ):
+            result = generate_stream_url(channel_id, start_state=state)
+            self.assertIsNotNone(result[0], result[6])
+            self.assertEqual(handshake.call_count, 1)
+            for i, expected in [(0, 1), (1, 2), (0, 2)]:
+                resolved = get_stream_info_for_switch(
+                    channel_id, self.streams[i].id, self.profiles[i].id,
+                    stalker_client_cache=cache, reconnect=True,
+                )
+                self.assertNotIn("error", resolved)
+                self.assertEqual(handshake.call_count, expected)
+            self.assertEqual(len(cache), 2)
 
     def test_start_moves_on_to_the_next_stream_when_the_first_fails(self):
         self._resolve({"HGTV tiger"})
