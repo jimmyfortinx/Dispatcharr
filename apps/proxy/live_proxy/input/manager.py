@@ -540,8 +540,8 @@ class StreamManager:
         recovery = self._stalker_recovery
         remaining = recovery.remaining() if recovery else None
         if remaining is None:
-            self._refresh_runtime_stream_url(reason="retry")
-            return True
+            resolved = self._refresh_runtime_stream_url(reason="retry")
+            return recovery is None or resolved
         if self._recovery_exhausted():
             return False
         logger.info(
@@ -549,9 +549,28 @@ class StreamManager:
             self.channel_id, self.retry_count, recovery.MAX_RETRIES, remaining,
         )
         with gevent.Timeout(remaining, False):
-            self._refresh_runtime_stream_url(reason="retry")
-            return recovery.remaining() > 0
+            resolved = self._refresh_runtime_stream_url(reason="retry")
+            return resolved and recovery.remaining() > 0
         return False
+
+    def _retry_failed_link_refresh(self):
+        """Charge a failed Stalker lookup to the same budget as a failed socket."""
+        recovery = self._stalker_recovery
+        if recovery is None or self._recovery_exhausted():
+            return False
+        failures = self._record_connection_failure()
+        if failures >= self.max_retries or self._recovery_exhausted():
+            return False
+        delay = self._reconnect_backoff_seconds(failures)
+        remaining = recovery.remaining()
+        if remaining is not None and delay >= remaining:
+            return False
+        logger.info(
+            "Stalker link refresh failed for channel %s, skipping stale URL and retrying in %.2fs",
+            self.channel_id, delay,
+        )
+        gevent.sleep(delay)
+        return True
 
     def _record_connection_failure(self):
         """Record a failure; reset the counter if the last one was long ago."""
@@ -1011,6 +1030,12 @@ class StreamManager:
                         break
                     if self.retry_count > 0:
                         if not self._refresh_retry_url():
+                            if self._stop_if_idle():
+                                return
+                            if not self.running or self.needs_stream_switch:
+                                break
+                            if self._retry_failed_link_refresh():
+                                continue
                             logger.warning("Stalker recovery exhausted for channel %s", self.channel_id)
                             url_failed = True
                             break
@@ -3286,7 +3311,7 @@ class StreamManager:
         return self.retry_count < self.max_retries
 
     def _refresh_runtime_stream_url(self, reason="reconnect"):
-        """Refresh the current stream URL when the provider uses short-lived URLs."""
+        """Return True if the provider confirmed a URL, even if only headers changed."""
         if not self.current_stream_id:
             return False
 
@@ -3335,7 +3360,7 @@ class StreamManager:
                 f"{old_url} -> {self.url}"
             )
 
-        return refreshed
+        return True
 
     def _connection_is_awaiting_data(self):
         return getattr(self, '_connection_awaiting_data', True)
@@ -3554,7 +3579,9 @@ class StreamManager:
             self.reconnecting = True
 
             try:
-                self._refresh_runtime_stream_url(reason="health_reconnect")
+                resolved = self._refresh_runtime_stream_url(reason="health_reconnect")
+                if not resolved and self._stalker_recovery is not None:
+                    return False
                 self.stream_type = detect_stream_type(self.url)
                 self._apply_transport_mode_override()
 

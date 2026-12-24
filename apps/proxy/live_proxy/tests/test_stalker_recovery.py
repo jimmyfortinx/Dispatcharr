@@ -33,6 +33,7 @@ def manager():
         _last_upstream_status=None,
         advanced_stream_analysis=False,
         input_headers={},
+        user_agent="test-agent",
     )
 
 
@@ -215,14 +216,13 @@ class StalkerRecoveryTests(SimpleTestCase):
         sm._clear_connection_failure_history()
         self.assertIsNone(state.remaining())
 
-    def test_real_retry_loop_replay_cannot_reset_budget(self):
-        sm = manager()
+    def _run_retries(self, sm, resolutions):
         opens = []
 
         def establish():
             sm._stalker_recovery.opened()
             sm.connected = True
-            opens.append(sm.current_stream_id)
+            opens.append((sm.current_stream_id, sm.url, sm.input_headers))
             return True
 
         def process():
@@ -236,7 +236,10 @@ class StalkerRecoveryTests(SimpleTestCase):
             patch.object(sm, "_close_all_connections"),
             patch.object(sm, "_close_socket"),
             patch.object(sm, "_establish_http_connection", side_effect=establish),
-            patch.object(sm, "_refresh_runtime_stream_url") as refresh,
+            patch(
+                "apps.proxy.live_proxy.input.manager.get_stream_info_for_switch",
+                side_effect=resolutions,
+            ) as refresh,
             patch.object(sm, "_process_stream_data", side_effect=process),
             patch.object(
                 sm, "_try_next_stream_with_cooldown", return_value=False
@@ -246,6 +249,56 @@ class StalkerRecoveryTests(SimpleTestCase):
             patch("apps.proxy.live_proxy.input.manager.close_old_connections"),
         ):
             sm.run()
-        self.assertEqual(opens, [100, 100, 100])
         self.assertEqual(refresh.call_count, 2)
         switch.assert_called_once()
+        return opens
+
+    def test_real_retry_loop_replay_cannot_reset_budget(self):
+        sm = manager()
+        headers = {"X-Session": "renewed"}
+        opens = self._run_retries(sm, [{"url": sm.url, "input_headers": headers}] * 2)
+        self.assertEqual(
+            opens, [(100, sm.url, {}), (100, sm.url, headers), (100, sm.url, headers)]
+        )
+
+    def test_failed_link_refresh_skips_stale_socket_and_retries_portal(self):
+        sm = manager()
+        original = sm.url
+        new = "http://example.com/new.ts"
+        opens = self._run_retries(sm, [{"error": "timeout"}, {"url": new}])
+        self.assertEqual(opens, [(100, original, {}), (100, new, {})])
+
+    def test_two_failed_refreshes_switch_without_reopening_old_link(self):
+        sm = manager()
+        opens = self._run_retries(sm, [{"error": "timeout"}, {"url": ""}])
+        self.assertEqual(opens, [(100, sm.url, {})])
+
+    def test_non_stalker_refresh_remains_best_effort(self):
+        sm = manager()
+        sm._stalker_recovery = None
+        with patch.object(sm, "_refresh_runtime_stream_url", return_value=False):
+            self.assertTrue(sm._refresh_retry_url())
+
+    def test_failed_refresh_cannot_extend_deadline_with_backoff(self):
+        sm = manager()
+        sm._on_packets_received(burst(0))
+        sm._record_connection_failure()
+        sm._stalker_recovery.deadline = time.monotonic() + 0.2
+        with patch("apps.proxy.live_proxy.input.manager.gevent.sleep") as sleep:
+            self.assertFalse(sm._retry_failed_link_refresh())
+            sleep.assert_not_called()
+
+    def test_health_reconnect_does_not_open_unconfirmed_url(self):
+        sm = manager()
+        with (
+            patch.object(sm, "_log_reconnect_diagnostics"),
+            patch.object(
+                sm, "_refresh_runtime_stream_url", return_value=False
+            ) as refresh,
+            patch.object(sm, "_establish_http_connection") as connect,
+            patch.object(sm, "_close_connection") as close,
+        ):
+            self.assertFalse(sm._attempt_reconnect())
+        refresh.assert_called_once_with(reason="health_reconnect")
+        close.assert_not_called()
+        connect.assert_not_called()
