@@ -37,6 +37,7 @@ class VPNRedirectTests(SimpleTestCase):
             server_url="http://portal",
             custom_properties={"mac": "device-a"},
         )
+        self.profile.m3u_account = self.account
         self.stream = SimpleNamespace(
             id=123, m3u_account=self.account, custom_properties={"cmd": "channel1"}
         )
@@ -150,6 +151,60 @@ class VPNRedirectTests(SimpleTestCase):
         self.play(other)
         self.assertNotEqual(self.retry(), other)
         self.assertFalse(list(self.redis.scan_iter("vpn:retry:*")))
+
+    def test_stalker_uses_only_the_current_player_media_headers(self):
+        self.resolve.return_value = (
+            "http://media/private",
+            {
+                "Authorization": "Bearer portal",
+                "Cookie": "mac=private",
+                "User-Agent": "MAG",
+                "X-User-Agent": "STB",
+                "Origin": "http://portal",
+            },
+        )
+        token = self.mint()
+        self.assertEqual(
+            json.loads(self.redis.get(f"vpn:session:{token}"))["headers"], {}
+        )
+        for agent in ("Player", "Player retry"):
+            request = self.factory.get(
+                "/",
+                HTTP_USER_AGENT=agent,
+                HTTP_ACCEPT="video/mp2t",
+                HTTP_ACCEPT_LANGUAGE="fr-CA",
+                HTTP_ICY_METADATA="1",
+                HTTP_COOKIE="sessionid=private",
+                HTTP_AUTHORIZATION="Bearer local",
+                HTTP_X_API_KEY="local",
+                HTTP_X_USER_AGENT="STB",
+                HTTP_REFERER="http://private/",
+                HTTP_ORIGIN="http://local",
+                HTTP_X_FORWARDED_FOR="192.168.1.12",
+            )
+            self.assertEqual(vpn.playback(request, token).status_code, 200)
+            gevent.sleep(0)
+            self.assertEqual(
+                self.launch.call_args.args[0]["headers"],
+                {
+                    "User-Agent": agent,
+                    "Accept": "video/mp2t",
+                    "Accept-Language": "fr-CA",
+                    "Icy-MetaData": "1",
+                },
+            )
+        self.resolve.assert_called_once()
+
+    def test_no_player_agent_does_not_fall_back_to_stalker(self):
+        token = self.mint()
+        self.play(token)
+        self.assertEqual(self.launch.call_args.args[0]["headers"], {"User-Agent": ""})
+
+    def test_other_providers_keep_their_configured_headers(self):
+        self.account.account_type = "XC"
+        token = self.mint()
+        self.play(token)
+        self.assertEqual(self.launch.call_args.args[0]["headers"], {"Cookie": "mac"})
 
     def test_locked_only(self):
         self.assertFalse(is_vpn_redirect_profile(StreamProfile(name="VPN Redirect")))

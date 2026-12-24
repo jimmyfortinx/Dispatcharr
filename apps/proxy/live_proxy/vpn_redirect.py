@@ -32,6 +32,28 @@ SESSION_TTL = 90  # Idle time allowed for the player to reconnect.
 LEASE_TTL = 30
 CHANNEL_RETRY_TTL = 10  # UHF reopens the original channel URL after a disconnect.
 
+# Only copy media negotiation headers. nginx supplies Range separately. Cookies,
+# credentials, forwarding headers and the local Referer belong to Dispatcharr.
+PLAYER_HEADERS = (
+    "User-Agent",
+    "Accept",
+    "Accept-Language",
+    "Icy-MetaData",
+    "Cache-Control",
+    "Pragma",
+)
+
+
+def _player_headers(request_headers):
+    result = {
+        name: request_headers[name]
+        for name in PLAYER_HEADERS
+        if name in request_headers
+    }
+    # An explicit empty value suppresses Go's default User-Agent.
+    result.setdefault("User-Agent", "")
+    return result
+
 
 def _retry_key(channel, stream, profile, user, ip, agent):
     account = stream.m3u_account
@@ -113,7 +135,11 @@ def mint(channel, client_id, user, ip, agent, redis):
             "ip": ip,
             "client": client_id,
             "url": url,
-            "headers": headers,
+            # Stalker authentication is only needed to obtain the link.
+            # Do not persist portal credentials in the media session.
+            "headers": {}
+            if stream.m3u_account.account_type == M3UAccount.Types.STALKER
+            else headers,
             "attempt": 0,
             "retry_key": retry_key,
         }
@@ -210,7 +236,8 @@ def _watch(proc, redis, key, lease, client_id):
         _close(proc)
 
 
-def _serve(session, key, client_ip, agent, redis, lease):
+def _serve(session, key, client_ip, request_headers, redis, lease):
+    agent = request_headers.get("User-Agent")
     client_id = session["client"]
     user = None
     if session["user"] is not None:
@@ -270,7 +297,17 @@ def _serve(session, key, client_ip, agent, redis, lease):
             relay.client_key(client_id), mapping={"vpn_profile_id": stream_profile.pk}
         )
         ticket = secrets.token_hex(16)
-        proc = _launch(session, ticket, connection)
+        media = session
+        if profile.m3u_account.account_type == M3UAccount.Types.STALKER:
+            # Read the actual media request on every attempt, including retries
+            # of a cached URL. Never merge Stalker or session headers into it.
+            media = {**session, "headers": _player_headers(request_headers)}
+            logger.info(
+                "VPNRedirect [%s] media_headers=player fields=%s",
+                connection,
+                ",".join(sorted(media["headers"])),
+            )
+        proc = _launch(media, ticket, connection)
     except BaseException:
         release()
         raise
@@ -327,9 +364,7 @@ def playback(request, token):
                 return HttpResponse(status=403)
             if request.method == "HEAD":
                 return HttpResponse(content_type="video/mp2t")
-            result = _serve(
-                session, key, ip, request.headers.get("User-Agent"), redis, lease
-            )
+            result = _serve(session, key, ip, request.headers, redis, lease)
             handed_off = result.has_header("X-Accel-Redirect")
             return result
         finally:
