@@ -557,6 +557,7 @@ class StreamManager:
         now = time.time()
         if (
             self._last_failure_time is not None
+            and not (self._stalker_recovery and self._stalker_recovery.deadline is not None)
             and (now - self._last_failure_time) > self._retry_window_seconds
         ):
             self.retry_count = 0
@@ -568,7 +569,7 @@ class StreamManager:
 
     def _clear_connection_failure_history(self):
         if self._stalker_recovery:
-            self._stalker_recovery.deadline = None
+            self._stalker_recovery.clear_budget()
         self.retry_count = 0
         self._last_failure_time = None
 
@@ -3284,6 +3285,7 @@ class StreamManager:
             self.channel_id,
             self.current_stream_id,
             stalker_client_cache=getattr(self, "_stalker_client_cache", None),
+            reconnect=True,
         )
         if not stream_info or 'error' in stream_info or not stream_info.get('url'):
             logger.warning(
@@ -3760,10 +3762,13 @@ class StreamManager:
             # without sitting through a full chunk timeout past the deadline.
             chunk_timeout = ConfigHelper.chunk_timeout()
             recovery = self._stalker_recovery
-            if recovery and recovery.deadline is not None and recovery.seconds < 1.0:
-                # Allow a healthy stream to continue after the deadline, but
-                # neither null packets nor replay alone can keep a retry alive.
-                remaining = recovery.remaining()
+            if (recovery and recovery.deadline is not None
+                    and recovery.seconds < self._stable_connection_threshold):
+                # Only charge time without new playable video. Stable inputs
+                # return to normal health monitoring until the next outage.
+                # A blocking read can span both playback and the time left
+                # for recovery, subject to the normal chunk timeout.
+                remaining = recovery.deadline - time.monotonic()
                 if remaining <= 0:
                     self.needs_reconnect = True
                     return False

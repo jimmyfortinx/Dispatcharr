@@ -30,6 +30,7 @@ def _resolve_live_stream_context(
     stream: Stream,
     stalker_client_cache: Optional[dict] = None,
     allow_malformed_link: bool = False,
+    reconnect: bool = False,
 ) -> dict:
     """Resolve a stream URL and any upstream request context needed to fetch it.
 
@@ -83,7 +84,9 @@ def _resolve_live_stream_context(
         )
         if stalker_client_cache is not None:
             stalker_client_cache[cache_key] = client
-    if allow_malformed_link:
+    if reconnect:
+        resolved_url = client.resolve_playback_url(portal_url, custom_properties, reconnect=True)
+    elif allow_malformed_link:
         resolved_url = client.resolve_playback_url(
             portal_url, custom_properties, allow_malformed=True
         )
@@ -161,12 +164,13 @@ def _build_runtime_stream_info(
     stream_profile,
     stalker_client_cache: Optional[dict] = None,
     stream_context: Optional[dict] = None,
+    reconnect: bool = False,
 ) -> dict:
     """Build runtime playback info for a stream using provider-aware URL resolution."""
     m3u_account = stream.m3u_account
     if stream_context is None:
         stream_context = _resolve_live_stream_context(
-            stream, stalker_client_cache=stalker_client_cache
+            stream, stalker_client_cache=stalker_client_cache, reconnect=reconnect
         )
     if m3u_account and m3u_account.account_type == M3UAccount.Types.STALKER:
         stream_url = transform_url(
@@ -752,6 +756,7 @@ def get_stream_info_for_switch(
     target_stream_id: Optional[int] = None,
     target_profile_id: Optional[int] = None,
     stalker_client_cache: Optional[dict] = None,
+    reconnect: bool = False,
 ) -> dict:
     """
     Get stream information for a channel switch, optionally to a specific stream ID.
@@ -759,6 +764,7 @@ def get_stream_info_for_switch(
     Args:
         channel_id: The UUID of the channel
         target_stream_id: Optional specific stream ID to switch to
+        reconnect: Use the short watchdog check for a same-stream retry.
         stalker_client_cache: Optional dict, owned by the caller, used to reuse
             an already-authenticated StalkerClient across repeated calls (e.g.
             connection retries for the same channel) instead of re-handshaking
@@ -790,7 +796,8 @@ def get_stream_info_for_switch(
             profile = get_object_or_404(M3UAccountProfile, pk=m3u_profile_id)
             stream_profile = stream.get_stream_profile()
             return _build_runtime_stream_info(
-                stream, profile, stream_profile, stalker_client_cache=stalker_client_cache
+                stream, profile, stream_profile, stalker_client_cache=stalker_client_cache,
+                reconnect=reconnect,
             )
 
         channel = channel_or_stream
@@ -886,7 +893,7 @@ def get_stream_info_for_switch(
 
         m3u_account = m3u_profile.m3u_account
         stream_context = _resolve_live_stream_context(
-            stream, stalker_client_cache=stalker_client_cache
+            stream, stalker_client_cache=stalker_client_cache, reconnect=reconnect
         )
 
         if m3u_account.account_type == M3UAccount.Types.STALKER:

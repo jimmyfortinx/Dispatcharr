@@ -60,7 +60,8 @@ class StalkerSessionReuseTests(TestCase):
     def _resolve_twice(self, stalker_client_cache):
         seen_clients = []
 
-        def fake_resolve_playback_url(client, portal_url, channel_metadata):
+        def fake_resolve_playback_url(client, portal_url, channel_metadata, *, reconnect=False):
+            self.assertEqual(reconnect, bool(seen_clients))
             seen_clients.append(client)
             return "http://resolved.example.com/live/world-news"
 
@@ -83,6 +84,7 @@ class StalkerSessionReuseTests(TestCase):
             get_stream_info_for_switch(
                 self.stream.stream_hash,
                 stalker_client_cache=stalker_client_cache,
+                reconnect=True,
             )
 
         return seen_clients

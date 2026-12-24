@@ -37,6 +37,52 @@ def manager():
 
 
 class StalkerRecoveryTests(SimpleTestCase):
+    @patch("apps.proxy.live_proxy.input.stalker_recovery.time")
+    def test_short_resumption_preserves_time_for_second_retry(self, clock):
+        clock.monotonic.return_value = 100
+        sm = manager()
+        sm._on_packets_received(burst(0))
+        sm._record_connection_failure()
+        state = sm._stalker_recovery
+        state.opened()
+        clock.monotonic.return_value = 103
+        sm._on_packets_received(burst(30, count=7, offset=130))
+        self.assertAlmostEqual(state.seconds, 6.75)
+        clock.monotonic.return_value = 107
+        self.assertEqual(state.remaining(), 17)
+        clock.monotonic.return_value = 118.6
+        sm._last_failure_time = time.time() - sm._retry_window_seconds - 1
+        self.assertEqual(sm._record_connection_failure(), 2)
+        self.assertAlmostEqual(state.remaining(), 8.15)
+        state.opened()
+        sm._on_packets_received(burst(90, count=7, offset=130))
+        clock.monotonic.return_value = 126.75
+        self.assertTrue(sm._recovery_exhausted())
+
+    @patch("apps.proxy.live_proxy.input.stalker_recovery.time")
+    def test_early_close_does_not_bank_unplayed_video(self, clock):
+        clock.monotonic.return_value = 100
+        state = StalkerRecovery()
+        state.feed(burst(0))
+        state.failed()
+        state.opened()
+        clock.monotonic.return_value = 103
+        state.feed(burst(30, count=7, offset=130))
+        clock.monotonic.return_value = 104
+        state.failed()
+        self.assertEqual(state.remaining(), 17)
+        clock.monotonic.return_value = 105
+        self.assertEqual(state.remaining(), 16)
+
+    def test_retry_requests_short_watchdog(self):
+        sm = manager()
+        with patch(
+            "apps.proxy.live_proxy.input.manager.get_stream_info_for_switch",
+            return_value={"error": "portal unavailable"},
+        ) as resolve:
+            sm._refresh_runtime_stream_url()
+        self.assertTrue(resolve.call_args.kwargs["reconnect"])
+
     def test_selects_only_stalker_and_resets_when_switching_inputs(self):
         sm = manager()
         with patch(

@@ -10,6 +10,7 @@ from posixpath import dirname, join
 from urllib.parse import parse_qs, quote, quote_plus, urlparse, urlunparse
 from zoneinfo import ZoneInfo
 
+import gevent
 import requests
 
 
@@ -37,6 +38,8 @@ DEFAULT_USER_AGENT = (
     "(KHTML, like Gecko) MAG200 stbapp ver: 4 rev: 2116 Mobile Safari/533.3"
 )
 
+
+RECONNECT_WATCHDOG_SECONDS = 1.0
 
 # How many times create_link is asked before a malformed link is rejected,
 # and how long those retries may take in total.
@@ -745,8 +748,8 @@ class StalkerClient:
             raise StalkerError("Portal did not return any live TV genres.")
         return genres
 
-    def watchdog_update(self, portal_url):
-        payload = self._request(
+    def watchdog_update(self, portal_url, *, session=None, timeout=None):
+        return self._request(
             "GET",
             portal_url,
             query={
@@ -758,8 +761,9 @@ class StalkerClient:
                 "JsHttpRequest": "1-xml",
             },
             with_auth=True,
+            session=session,
+            timeout=timeout,
         )
-        return payload
 
     def get_all_channels(self, portal_url):
         payload = self._request(
@@ -937,12 +941,23 @@ class StalkerClient:
         self._authenticate_portal(portal_url)
         self._prepared_portal_url = portal_url
 
-    def prepare_playback_session(self, portal_url, force=False):
+    def prepare_playback_session(self, portal_url, force=False, *, reconnect=False):
         if force:
             self._prepared_portal_url = None
         self.prepare_authenticated_session(portal_url)
         try:
-            self.watchdog_update(portal_url)
+            if reconnect:
+                # The normal adapter retries reads. Keep the optional check
+                # off that adapter without changing retries for create_link.
+                limit = RECONNECT_WATCHDOG_SECONDS
+                with requests.Session() as session, gevent.Timeout(limit, False):
+                    session.trust_env = self.session.trust_env
+                    session.cookies = self.session.cookies
+                    self.watchdog_update(portal_url, session=session, timeout=limit)
+                    return
+                logger.info("Stalker reconnect watchdog timed out after %.2fs", limit)
+            else:
+                self.watchdog_update(portal_url)
         except StalkerError as exc:
             if not self._should_ignore_watchdog_error(exc):
                 raise
@@ -967,7 +982,6 @@ class StalkerClient:
         return any(marker in message for marker in refresh_markers)
 
     def _resolve_playback_url_once(self, portal_url, channel_metadata, allow_malformed=False):
-        self.prepare_playback_session(portal_url)
         cached_cmd = str(channel_metadata.get("cmd") or "").strip()
         cached_cmd_error = None
 
@@ -1155,8 +1169,12 @@ class StalkerClient:
         """Build headers for fetching the resolved Stalker media URL."""
         return self._headers(media_url, with_auth=True)
 
-    def resolve_playback_url(self, portal_url, channel_metadata, allow_malformed=False):
+    def resolve_playback_url(self, portal_url, channel_metadata, allow_malformed=False, *, reconnect=False):
         try:
+            if reconnect:
+                self.prepare_playback_session(portal_url, reconnect=True)
+            else:
+                self.prepare_playback_session(portal_url)
             return self._resolve_playback_url_once(portal_url, channel_metadata, allow_malformed)
         except StalkerMalformedLinkError:
             raise
@@ -1170,6 +1188,11 @@ class StalkerClient:
                 exc,
             )
             self._prepared_portal_url = None
+            if reconnect:
+                # Re-authentication must not repeat the optional check.
+                self.prepare_authenticated_session(portal_url)
+            else:
+                self.prepare_playback_session(portal_url)
             return self._resolve_playback_url_once(portal_url, channel_metadata, allow_malformed)
 
     def resolve_vod_playback_url(self, portal_url, cmd, series=None):
@@ -1759,7 +1782,7 @@ class StalkerClient:
                     return value
         return None
 
-    def _request(self, method, portal_url, query=None, data=None, with_auth=False, timeout=None):
+    def _request(self, method, portal_url, query=None, data=None, with_auth=False, timeout=None, session=None):
         headers = self._headers(portal_url, with_auth=with_auth)
         request_kwargs = {
             "headers": headers,
@@ -1771,7 +1794,7 @@ class StalkerClient:
             request_kwargs["data"] = data
 
         try:
-            response = self.session.request(method, portal_url, **request_kwargs)
+            response = (session or self.session).request(method, portal_url, **request_kwargs)
             response.raise_for_status()
         except requests.RequestException as exc:
             if with_auth and self._is_auth_status_error(exc):

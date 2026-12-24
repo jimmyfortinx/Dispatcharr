@@ -1,5 +1,6 @@
 from unittest.mock import patch
 
+import gevent
 from django.test import TestCase
 
 from apps.channels.models import Stream
@@ -301,6 +302,45 @@ class StalkerPhase5PreviewTests(TestCase):
             "http://portal.example.com/stalker_portal/portal.php",
             "stale",
         )
+
+    def test_reconnect_interrupts_slow_watchdog_before_requesting_link(self):
+        portal = "http://portal.example.com/portal.php"
+        client = StalkerClient(server_url=portal, mac="00:1A:79:00:00:40")
+        completed = []
+
+        def slow_watchdog(*args, **kwargs):
+            gevent.sleep(1)
+            completed.append(True)
+
+        with (
+            patch("apps.m3u.stalker.RECONNECT_WATCHDOG_SECONDS", 0.02),
+            patch.object(client, "prepare_authenticated_session"),
+            patch.object(client, "watchdog_update", side_effect=slow_watchdog),
+            patch.object(client, "create_link", return_value="link"),
+        ):
+            self.assertEqual(client.resolve_playback_url(portal, {"cmd": "live"}, reconnect=True), "link")
+        self.assertFalse(completed)
+
+    def test_reconnect_bounds_watchdog_once_even_when_link_needs_new_auth(self):
+        portal = "http://portal.example.com/portal.php"
+        client = StalkerClient(server_url=portal, mac="00:1A:79:00:00:40")
+        link = "http://media.example.com/live.ts"
+        with (
+            patch.object(client, "prepare_authenticated_session") as auth,
+            patch.object(client, "_request", side_effect=StalkerError("timed out")) as check,
+            patch.object(client, "create_link", side_effect=[StalkerRecoverableError("401"), link]),
+        ):
+            result = client.resolve_playback_url(portal, {"cmd": "live"}, reconnect=True)
+
+        self.assertEqual(result, link)
+        self.assertEqual(auth.call_count, 2)
+        check.assert_called_once()
+        options = check.call_args.kwargs
+        self.assertEqual(options["query"]["action"], "get_events")
+        self.assertEqual(options["timeout"], 1.0)
+        self.assertIs(options["session"].cookies, client.session.cookies)
+        self.assertEqual(options["session"].get_adapter(portal).max_retries.total, 0)
+        self.assertEqual(client.session.get_adapter(portal).max_retries.total, 1)
 
     def test_prepare_playback_session_ignores_non_critical_watchdog_failures(self):
         client = StalkerClient(
