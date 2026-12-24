@@ -144,6 +144,27 @@ class HLSManagerDiscontinuityTests(SimpleTestCase):
         )
         ts_buffer.discontinuities_in_range.assert_called_with(0, 2)
 
+    def test_reconnect_cuts_at_next_present_chunk_and_switch_takes_priority(self):
+        ts_buffer = MagicMock()
+        ts_buffer.index = 6
+        ts_buffer.resolve_join_position.return_value = (0, None)
+        ts_buffer.discontinuities_in_range.return_value = [5]
+        ts_buffer.reconnects_in_range.return_value = [2, 5]
+        mgr = self._manager(ts_buffer)
+
+        def get_data(index):
+            if not index:
+                return [(1, b"before"), (3, b"after"), (5, b"switch"), (6, b"more")], 6
+            mgr.running = False
+            return [], index
+
+        ts_buffer.get_optimized_client_data_indexed.side_effect = get_data
+        with patch.object(mgr, "_cut_for_discontinuity", wraps=mgr._cut_for_discontinuity) as cut:
+            mgr._segmenter_loop()
+        self.assertEqual([c.kwargs["reconnect"] for c in cut.call_args_list], [True, False])
+        self.assertEqual([c.kwargs["reason"] for c in cut.call_args_list],
+                         ["buffer index 3", "buffer index 5"])
+
     def test_no_cut_when_sidecar_empty(self):
         chunk = b"STEADY"
         ts_buffer = MagicMock()
@@ -264,6 +285,7 @@ class HLSInitialPlaylistGateTests(SimpleTestCase):
         mgr._last_segment_ts = None
         mgr._playlist_published = False
         mgr._redis = MagicMock()
+        mgr._replay = MagicMock()
         mgr.segment_buffer = MagicMock()
         mgr.segment_buffer.put_chunk.return_value = True
         mgr.segment_buffer.index = 0

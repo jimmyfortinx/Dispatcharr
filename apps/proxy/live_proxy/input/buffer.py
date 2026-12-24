@@ -1,5 +1,6 @@
 """Buffer management for TS streams"""
 
+from collections import deque
 import threading
 import time
 from ..chunk_time_lookup import (
@@ -116,6 +117,9 @@ class StreamBuffer(DiscontinuitySidecarMixin):
         self._disc_stamp_active = False
         self._disc_stamped_pids = set()
         self._disc_mark_index = 0
+        # HLS runs on the input owner. Keep transport restarts local so they
+        # do not restart the unrelated fMP4 and transcode consumers.
+        self._reconnect_indexes = deque(maxlen=256)
 
         # Advanced stream analysis: score each chunk by end-of-chunk media time so
         # joins use stream time behind the head. Samples are passed through from
@@ -591,6 +595,12 @@ class StreamBuffer(DiscontinuitySidecarMixin):
         self._write_buffer = bytearray(self._write_buffer[aligned:])
         return self._write_chunk_unlocked(chunk_data)
 
+    def reconnects_in_range(self, start, end):
+        """First chunks after a transport close, including holes in the ring."""
+        if not self._reconnect_indexes or self._reconnect_indexes[-1] <= start:
+            return []
+        return [i for i in tuple(self._reconnect_indexes) if start < i <= end]
+
     def reset_buffer_position(self):
         """
         Reset internal buffers for a clean stream transition (failover).
@@ -609,6 +619,11 @@ class StreamBuffer(DiscontinuitySidecarMixin):
         """
         try:
             with self.lock:
+                # Only a subsequent write can expose the mark. Failed opens
+                # without new media all refer to the same next chunk.
+                next_index = self.index + 1
+                if self.index and (not self._reconnect_indexes or self._reconnect_indexes[-1] != next_index):
+                    self._reconnect_indexes.append(next_index)
                 old_write_size = len(self._write_buffer)
                 old_partial_size = len(getattr(self, '_partial_packet', b''))
 

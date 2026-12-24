@@ -1,0 +1,168 @@
+"""HLS reconnection tests with distinct video payloads and independent PTS."""
+
+from unittest.mock import MagicMock, patch
+
+from django.test import SimpleTestCase
+
+from apps.proxy.live_proxy.output.hls.manager import HLSOutputManager
+from apps.proxy.live_proxy.output.hls.replay import HLSReplayGuard
+from apps.proxy.live_proxy.output.hls.segmenter import (
+    Segment,
+    TSSegmenter,
+    render_media_playlist,
+)
+from apps.proxy.live_proxy.tests.test_hls_segmenter import (
+    VIDEO_PID,
+    make_pat,
+    make_pes_header,
+    make_pmt,
+)
+from apps.proxy.live_proxy.tests.test_relay import payload_packet
+from apps.proxy.live_proxy.ts_clock import PTS_WRAP_SECONDS, extract_pts
+
+
+def group(start, labels, spacing=0.25):
+    """One IDR and three other pictures, each PES split across two TS packets."""
+    data = bytearray()
+    for i, label in enumerate(labels):
+        pes = make_pes_header((start + i * spacing) % PTS_WRAP_SECONDS)
+        pes += b"\x00\x00\x00\x01" + (b"\x65" if i == 0 else b"\x41")
+        pes += bytes([label]) * 270
+        data.extend(payload_packet(pes[:170], VIDEO_PID, counter=2 * i))
+        data.extend(
+            payload_packet(pes[170:], VIDEO_PID, start=False, counter=2 * i + 1)
+        )
+    return bytes(data)
+
+
+def video_labels(data):
+    return [
+        data[i + 187]
+        for i in range(0, len(data), 188)
+        if extract_pts(data[i : i + 188]) is not None
+    ]
+
+
+A, B, C, D = range(1, 5), range(5, 9), range(9, 13), range(13, 17)
+TABLES = make_pat() + make_pmt()
+
+
+class ReplayTests(SimpleTestCase):
+    def setUp(self):
+        self.guard = HLSReplayGuard("test")
+
+    def remember(self, data):
+        self.guard.published(Segment(data, 4, video_pid=VIDEO_PID))
+        self.guard.boundary(reconnect=True)
+
+    def test_reconnect_on_either_clock_trims_only_matching_groups(self):
+        for start in (101, 0, PTS_WRAP_SECONDS - 1):
+            with self.subTest(start=start):
+                seg = TSSegmenter(target_duration=4, replay=self.guard)
+                for segment in seg.feed(
+                    TABLES + group(100, A) + group(101, B) + group(102, C)
+                ):
+                    self.guard.published(segment)
+                self.guard.published(seg.flag_discontinuity())
+                self.guard.boundary(reconnect=True)
+                # Split input even in the middle of a TS packet.
+                new = (
+                    TABLES
+                    + group(start, B)
+                    + group(start + 1, C)
+                    + group(start + 2, D)
+                    + group(start + 3, A)
+                )
+                published = []
+                for i in range(0, len(new), 333):
+                    published.extend(seg.feed(new[i : i + 333]))
+                self.assertEqual(len(published), 1)
+                post = published[0]
+                self.assertEqual(video_labels(post.data), list(D))
+                self.assertTrue(post.data.startswith(TABLES))
+                self.assertAlmostEqual(post.duration, 1.0)
+                self.assertTrue(post.discontinuity)
+                self.assertFalse(seg.flag_discontinuity().discontinuity)
+
+    def test_ambiguous_missing_or_changed_pictures_never_trim(self):
+        for history, new in [
+            (group(0, A) + group(1, A), group(10, A)),
+            (group(0, A), group(10, [1, 2, 3, 99])),
+            (group(0, A), group(10, A)[:-188]),
+            (group(0, A), group(10, A, spacing=0.5)),
+            (group(0, A), group(10, [1, 2])),
+            (group(0, [1, 1, 1, 1]), group(10, [1, 1, 1, 1])),
+        ]:
+            self.remember(history)
+            self.assertFalse(self.guard.drop_group(new, VIDEO_PID, 1))
+            self.assertFalse(self.guard.drop_group(group(11, A), VIDEO_PID, 1))
+
+    def test_disconnected_mid_picture_can_only_trim_earlier_complete_groups(self):
+        self.remember(group(0, A) + group(1, B)[:-188])
+        self.assertTrue(self.guard.drop_group(group(20, A), VIDEO_PID, 1))
+        self.assertFalse(self.guard.drop_group(group(21, B), VIDEO_PID, 1))
+
+    def test_never_jump_to_a_second_match_elsewhere(self):
+        self.remember(group(0, A) + group(1, B) + group(2, C))
+        self.assertTrue(self.guard.drop_group(group(20, A), VIDEO_PID, 1))
+        self.assertFalse(self.guard.drop_group(group(21, C), VIDEO_PID, 1))
+
+    def test_no_trim_on_slow_reconnect_switch_or_audio(self):
+        with patch(
+            "apps.proxy.live_proxy.output.hls.replay.time.monotonic", side_effect=[0, 3]
+        ):
+            self.remember(group(0, A))
+            self.assertFalse(self.guard.drop_group(group(20, A), VIDEO_PID, 1))
+        self.guard.published(Segment(group(0, A), 1, video_pid=VIDEO_PID))
+        self.guard.boundary(reconnect=False)
+        self.assertFalse(self.guard.drop_group(group(20, A), VIDEO_PID, 1))
+        self.guard.published(Segment(group(0, A), 1))
+        self.guard.boundary(reconnect=True)
+        self.assertFalse(self.guard.drop_group(group(20, A), VIDEO_PID, 1))
+
+    def test_manager_publishes_single_tag_no_repeated_video_and_contiguous_sequence(
+        self,
+    ):
+        buf = MagicMock()
+        buf.index = 2
+        buf.resolve_join_position.return_value = (0, None)
+        buf.discontinuities_in_range.return_value = []
+        buf.reconnects_in_range.return_value = [2]
+        manager = HLSOutputManager.__new__(HLSOutputManager)
+        manager.channel_id = "test"
+        manager.ts_buffer = buf
+        manager.running = True
+        manager.segment_duration = 4
+        manager.adv_target = 6
+        manager.start_behind = 5
+        manager._window = []
+        manager._set_state = MagicMock()
+        manager._prune_playlist_window = MagicMock()
+        manager._maybe_write_playlist_state = MagicMock()
+        manager.segment_buffer = MagicMock(index=0)
+        stored = []
+
+        def store(data):
+            manager.segment_buffer.index += 1
+            stored.append(data)
+            return True
+
+        def read(index):
+            if index:
+                manager.running = False
+                return [], index
+            return [
+                (1, TABLES + group(100, A) + group(101, B)),
+                (2, TABLES + group(0, B) + group(1, C) + group(2, D)),
+            ], 2
+
+        manager.segment_buffer.put_chunk.side_effect = store
+        buf.get_optimized_client_data_indexed.side_effect = read
+        manager._segmenter_loop()
+        self.assertEqual(
+            [video_labels(data) for data in stored], [list(A), list(B), list(C)]
+        )
+        playlist = render_media_playlist(manager._window, 4, adv_target=6)
+        self.assertEqual([e["seq"] for e in manager._window], [1, 2, 3])
+        self.assertEqual(playlist.count("#EXT-X-DISCONTINUITY"), 1)
+        self.assertIn("2.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:1.000,\n3.ts", playlist)

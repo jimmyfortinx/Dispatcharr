@@ -17,6 +17,7 @@ import time
 
 from core.utils import RedisClient
 from ..buffer import OutputStreamBuffer
+from .replay import HLSReplayGuard
 from .segmenter import TSSegmenter
 from .waiters import notify_playlist_ready
 from ...constants import EventType
@@ -224,7 +225,9 @@ class HLSOutputManager:
 
     def _segmenter_loop(self):
         """Read TS chunks from Redis and feed them through the segmenter."""
+        self._replay = HLSReplayGuard(self.channel_id)
         segmenter = TSSegmenter(
+            replay=self._replay,
             target_duration=max(0.0, float(self.segment_duration) - _EARLY_KEYFRAME_SLACK),
             max_segment_duration=float(self.adv_target) + _FORCE_CUT_SLACK,
         )
@@ -310,14 +313,18 @@ class HLSOutputManager:
                             local_index, new_index
                         )
                     )
+                    reconnect_at = self.ts_buffer.reconnects_in_range(local_index, new_index)
                     prev_index = local_index
                     for chunk_index, chunk in indexed:
                         if not self.running:
                             break
-                        if any(prev_index < disc <= chunk_index for disc in disc_at):
+                        switched = any(prev_index < disc <= chunk_index for disc in disc_at)
+                        restarted = any(prev_index < mark <= chunk_index for mark in reconnect_at)
+                        if switched or restarted:
                             self._cut_for_discontinuity(
                                 segmenter,
                                 reason=f"buffer index {chunk_index}",
+                                reconnect=restarted and not switched,
                             )
                         if join_target is not None:
                             chunk = self.ts_buffer.prepare_first_join_chunk(
@@ -354,13 +361,14 @@ class HLSOutputManager:
         finally:
             logger.debug(f"[HLS:{self.channel_id}] Segmenter loop exited")
 
-    def _cut_for_discontinuity(self, segmenter, reason=""):
+    def _cut_for_discontinuity(self, segmenter, reason="", reconnect=False):
         """Hard-cut the open segment; the next started segment is tagged."""
         tail = segmenter.flag_discontinuity()
         if tail is not None:
             self._store_segment(tail)
-        logger.debug(
-            f"[HLS:{self.channel_id}] Discontinuity cut"
+        self._replay.boundary(reconnect)
+        logger.info(
+            f"[HLS:{self.channel_id}] Discontinuity cut (reconnect={reconnect})"
             f"{f' ({reason})' if reason else ''}; next segment will be marked"
         )
 
@@ -489,6 +497,7 @@ class HLSOutputManager:
         """Store one finished segment and refresh the playlist descriptor."""
         if not self.segment_buffer.put_chunk(segment.data):
             return
+        self._replay.published(segment)
         seq = self.segment_buffer.index
         self._window.append({
             "seq": seq,

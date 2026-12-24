@@ -292,6 +292,20 @@ class MarkDiscontinuityTests(TestCase):
         # After the first post-mark chunk, stamping is done.
         self.assertFalse(buf._disc_stamp_active)
 
+    def test_reconnect_marks_only_the_next_hls_chunk_once(self):
+        buf, redis = self._buffer()
+        buf.reset_buffer_position()
+        self.assertEqual(buf.reconnects_in_range(0, 1), [])
+        buf.add_chunk(_pkt(256) * 4)
+        buf.reset_buffer_position()
+        buf.reset_buffer_position()
+        buf.add_chunk(_pkt(256) * 4)
+        self.assertEqual(buf.reconnects_in_range(0, 1), [])
+        self.assertEqual(buf.reconnects_in_range(1, 2), [2])
+        self.assertEqual(buf.reconnects_in_range(2, 3), [])
+        self.assertEqual(buf.discontinuities_in_range(0, 2), [])
+        self.assertEqual(redis.kv[f"{buf.buffer_prefix}2"], _pkt(256) * 4)
+
     def test_discontinuities_in_range_bounds(self):
         buf, redis = self._buffer()
         buf.mark_discontinuity()  # empty buffer: records index 1

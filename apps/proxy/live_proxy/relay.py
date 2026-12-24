@@ -429,6 +429,31 @@ class VideoReplayProbe:
             result = self.finish() or result
         return result
 
+    @classmethod
+    def video_samples(cls, data, video_pid):
+        """HLS already knows the video PID. Use its PES timestamps as the
+        clock because the segment's first PCR can precede its first keyframe.
+        Keep a gap for any incomplete sample so a partial match cannot trim it.
+        """
+        from .ts_clock import extract_pts
+
+        probe = cls()
+        samples = []
+        for start in range(0, len(data) - TS_PACKET_SIZE + 1, TS_PACKET_SIZE):
+            if ((data[start + 1] & 0x1F) << 8 | data[start + 2]) != video_pid:
+                continue
+            if data[start + 1] & 0x40:
+                pts = extract_pts(data[start:start + TS_PACKET_SIZE])
+                probe._pcr = round(pts * PCR_HZ) if pts is not None else None
+                samples.append(None)
+            if probe._pcr is None:
+                continue
+            sample = probe._sample_video(data, start)
+            if sample is not None:
+                samples[-1] = sample
+                probe._pcr = None
+        return samples
+
     def _sample_video(self, data, start):
         flags = data[start + 3]
         if flags & 0xD0 != 0x10 or data[start + 1] & 0x80:

@@ -77,12 +77,13 @@ MIN_STARTUP_SEGMENT_SECONDS = 1.0
 class Segment:
     """One finished HLS media segment."""
 
-    __slots__ = ("data", "duration", "discontinuity")
+    __slots__ = ("data", "duration", "discontinuity", "video_pid")
 
-    def __init__(self, data, duration, discontinuity=False):
+    def __init__(self, data, duration, discontinuity=False, video_pid=None):
         self.data = data
         self.duration = duration
         self.discontinuity = discontinuity
+        self.video_pid = video_pid
 
 
 class TSSegmenter:
@@ -92,7 +93,8 @@ class TSSegmenter:
     """
 
     def __init__(self, target_duration=4.0, max_segment_duration=None,
-                 startup_keyframe_cuts=4):
+                 startup_keyframe_cuts=4, replay=None):
+        self._replay = replay
         self.target_duration = float(target_duration)
         # Hard ceiling: force a cut before a segment can exceed this, so
         # EXTINF rounded to the nearest integer stays <= TARGETDURATION even
@@ -309,6 +311,17 @@ class TSSegmenter:
                     self._begin_segment(pts, opening_packet=packet, opening_params=found_in_packet)
                 else:
                     elapsed = self._elapsed(pts, self._segment_start_pts)
+                    if (
+                        self._current_discontinuity
+                        and self._replay is not None
+                        and self._replay.drop_group(self._current, pid, elapsed)
+                    ):
+                        # Only trim up to a decodable boundary. Rebuild PAT,
+                        # PMT and parameter sets and carry the tag forward.
+                        self._pending_discontinuity = True
+                        self._begin_segment(pts, opening_packet=packet, opening_params=found_in_packet)
+                        self._current.extend(packet)
+                        return None
                     # Fast-start ladder: while starter cuts remain, close
                     # at the first keyframe past the startup floor (not
                     # every keyframe: IDR bursts would otherwise emit
@@ -500,6 +513,7 @@ class TSSegmenter:
             bytes(self._current),
             float(duration),
             discontinuity=self._current_discontinuity,
+            video_pid=self._video_pid,
         )
         self._current = bytearray()
         self._current_discontinuity = False
