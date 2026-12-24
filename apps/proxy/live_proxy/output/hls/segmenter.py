@@ -77,13 +77,14 @@ MIN_STARTUP_SEGMENT_SECONDS = 1.0
 class Segment:
     """One finished HLS media segment."""
 
-    __slots__ = ("data", "duration", "discontinuity", "video_pid")
+    __slots__ = ("data", "duration", "discontinuity", "video_pid", "media_offset")
 
-    def __init__(self, data, duration, discontinuity=False, video_pid=None):
+    def __init__(self, data, duration, discontinuity=False, video_pid=None, media_offset=0):
         self.data = data
         self.duration = duration
         self.discontinuity = discontinuity
         self.video_pid = video_pid
+        self.media_offset = media_offset
 
 
 class TSSegmenter:
@@ -112,6 +113,7 @@ class TSSegmenter:
         self._startup_cuts_remaining = int(startup_keyframe_cuts)
         self._pending = bytearray()
         self._current = bytearray()
+        self._media_offset = 0
         self._pat_packet = None
         self._pmt_packet = None
         self._pmt_sections = PsiSectionAssembler()
@@ -314,7 +316,9 @@ class TSSegmenter:
                     if (
                         self._current_discontinuity
                         and self._replay is not None
-                        and self._replay.drop_group(self._current, pid, elapsed)
+                        and self._replay.drop_group(
+                            memoryview(self._current)[self._media_offset:], pid, elapsed
+                        )
                     ):
                         # Only trim up to a decodable boundary. Rebuild PAT,
                         # PMT and parameter sets and carry the tag forward.
@@ -499,6 +503,9 @@ class TSSegmenter:
             # opening_params is the NAL scan the caller already did for this
             # same packet, reused here to avoid a second walk.
             self._maybe_inject_parameter_sets(opening_packet, opening_params or {})
+        # Only fingerprint provider packets. Cached parameter sets are
+        # synthetic untimed PES packets and can differ between two cuts.
+        self._media_offset = len(self._current)
         self._segment_start_pts = pts
         self._seg_first_pts = pts
         self._seg_last_pts = pts
@@ -514,6 +521,7 @@ class TSSegmenter:
             float(duration),
             discontinuity=self._current_discontinuity,
             video_pid=self._video_pid,
+            media_offset=self._media_offset,
         )
         self._current = bytearray()
         self._current_discontinuity = False

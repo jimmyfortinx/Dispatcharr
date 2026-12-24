@@ -29,7 +29,9 @@ class HLSReplayGuard:
             self._previous = ()
         if segment.video_pid is not None:
             self._history.extend(
-                VideoReplayProbe.video_samples(segment.data, segment.video_pid)
+                VideoReplayProbe.video_samples(
+                    memoryview(segment.data)[segment.media_offset :], segment.video_pid
+                )
             )
 
     def boundary(self, reconnect):

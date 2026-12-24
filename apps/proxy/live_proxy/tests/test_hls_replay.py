@@ -13,6 +13,7 @@ from apps.proxy.live_proxy.output.hls.segmenter import (
 )
 from apps.proxy.live_proxy.tests.test_hls_segmenter import (
     VIDEO_PID,
+    make_h264_pes,
     make_pat,
     make_pes_header,
     make_pmt,
@@ -83,6 +84,21 @@ class ReplayTests(SimpleTestCase):
                 self.assertAlmostEqual(post.duration, 1.0)
                 self.assertTrue(post.discontinuity)
                 self.assertFalse(seg.flag_discontinuity().discontinuity)
+
+    def test_injected_parameter_sets_are_not_missing_video_samples(self):
+        seg = TSSegmenter(target_duration=4, replay=self.guard)
+        # Cached parameter sets add a synthetic untimed PES before IDR-only
+        # segments. The source pictures are the same on either side.
+        source = make_h264_pes(0, [7, 8, 5]) + group(1, A) + group(2, B)
+        for segment in seg.feed(TABLES + source):
+            self.guard.published(segment)
+        self.guard.published(seg.flag_discontinuity())
+        self.guard.boundary(reconnect=True)
+        resumed = seg.feed(
+            TABLES + group(1, A) + group(2, B) + group(3, C) + group(4, D)
+        )
+        self.assertEqual([video_labels(s.data) for s in resumed], [list(C)])
+        self.assertTrue(resumed[0].discontinuity)
 
     def test_ambiguous_missing_or_changed_pictures_never_trim(self):
         for history, new in [
