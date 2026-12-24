@@ -529,10 +529,13 @@ class StreamManager:
         recovery = self._stalker_recovery
         return recovery is not None and recovery.established
 
-    def _recovery_exhausted(self):
+    def _recovery_exhausted(self, delay=0):
         recovery = self._stalker_recovery
-        return self._prefer_same_stream() and (
-            self.retry_count > recovery.MAX_RETRIES or recovery.remaining() == 0
+        if not self._prefer_same_stream():
+            return False
+        remaining = recovery.remaining()
+        return self.retry_count > recovery.MAX_RETRIES or (
+            remaining is not None and remaining <= delay
         )
 
     def _refresh_retry_url(self):
@@ -546,7 +549,7 @@ class StreamManager:
             return False
         logger.info(
             "Stalker recovery for channel %s: retry %d/%d, %.2fs remaining",
-            self.channel_id, self.retry_count, recovery.MAX_RETRIES, remaining,
+            self.channel_id, self.retry_count, min(recovery.MAX_RETRIES, self.max_retries - 1), remaining,
         )
         with gevent.Timeout(remaining, False):
             resolved = self._refresh_runtime_stream_url(reason="retry")
@@ -562,8 +565,7 @@ class StreamManager:
         if failures >= self.max_retries or self._recovery_exhausted():
             return False
         delay = self._reconnect_backoff_seconds(failures)
-        remaining = recovery.remaining()
-        if remaining is not None and delay >= remaining:
+        if self._recovery_exhausted(delay):
             return False
         logger.info(
             "Stalker link refresh failed for channel %s, skipping stale URL and retrying in %.2fs",
@@ -1176,6 +1178,9 @@ class StreamManager:
                         else:
                             # Wait with exponential backoff before retrying
                             timeout = self._reconnect_backoff_seconds(failures)
+                            if self._recovery_exhausted(timeout):
+                                url_failed = True
+                                continue
                             logger.info(
                                 f"Reconnecting in {timeout} seconds... "
                                 f"(attempt {failures}/{self.max_retries}) "
@@ -1216,6 +1221,9 @@ class StreamManager:
                         else:
                             # Wait with exponential backoff before retrying
                             timeout = self._reconnect_backoff_seconds(failures)
+                            if self._recovery_exhausted(timeout):
+                                url_failed = True
+                                continue
                             logger.info(
                                 f"Reconnecting in {timeout} seconds after error... "
                                 f"(attempt {failures}/{self.max_retries}) "

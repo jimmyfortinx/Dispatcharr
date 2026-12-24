@@ -11,7 +11,7 @@ from ..relay import VideoReplayProbe, pcr_gap_seconds
 class StalkerRecovery:
     """Track new video across connections without retaining the video itself."""
 
-    MAX_RETRIES = 2
+    MAX_RETRIES = 3
     RECOVERY_SECONDS = 20.0
     HISTORY_SIZE = 8192
     SILENCE_SECONDS = 5.0

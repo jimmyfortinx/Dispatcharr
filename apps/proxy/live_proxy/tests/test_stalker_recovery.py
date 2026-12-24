@@ -249,29 +249,63 @@ class StalkerRecoveryTests(SimpleTestCase):
             patch("apps.proxy.live_proxy.input.manager.close_old_connections"),
         ):
             sm.run()
-        self.assertEqual(refresh.call_count, 2)
+        self.assertEqual(refresh.call_count, len(resolutions))
         switch.assert_called_once()
         return opens
 
     def test_real_retry_loop_replay_cannot_reset_budget(self):
         sm = manager()
         headers = {"X-Session": "renewed"}
-        opens = self._run_retries(sm, [{"url": sm.url, "input_headers": headers}] * 2)
-        self.assertEqual(
-            opens, [(100, sm.url, {}), (100, sm.url, headers), (100, sm.url, headers)]
-        )
+        opens = self._run_retries(sm, [{"url": sm.url, "input_headers": headers}] * 3)
+        self.assertEqual(opens, [(100, sm.url, {})] + [(100, sm.url, headers)] * 3)
 
     def test_failed_link_refresh_skips_stale_socket_and_retries_portal(self):
         sm = manager()
         original = sm.url
         new = "http://example.com/new.ts"
-        opens = self._run_retries(sm, [{"error": "timeout"}, {"url": new}])
+        opens = self._run_retries(sm, [{"error": "timeout"}] * 2 + [{"url": new}])
         self.assertEqual(opens, [(100, original, {}), (100, new, {})])
 
-    def test_two_failed_refreshes_switch_without_reopening_old_link(self):
+    def test_three_failed_refreshes_switch_without_reopening_old_link(self):
         sm = manager()
+        opens = self._run_retries(sm, [{"error": "timeout"}, {"url": ""}, {}])
+        self.assertEqual(opens, [(100, sm.url, {})])
+
+    def test_lower_configured_attempt_limit_still_applies(self):
+        sm = manager()
+        sm.max_retries = 3
         opens = self._run_retries(sm, [{"error": "timeout"}, {"url": ""}])
         self.assertEqual(opens, [(100, sm.url, {})])
+
+    @patch("apps.proxy.live_proxy.input.stalker_recovery.time")
+    def test_third_refresh_only_gets_the_remaining_time(self, clock):
+        sm = manager()
+        clock.monotonic.return_value = 100
+        sm._on_packets_received(burst(0))
+        sm._record_connection_failure()
+        with patch("apps.proxy.live_proxy.input.manager.gevent.sleep"):
+            clock.monotonic.return_value = 105.25
+            self.assertTrue(sm._retry_failed_link_refresh())
+            clock.monotonic.return_value = 110.75
+            self.assertTrue(sm._retry_failed_link_refresh())
+        clock.monotonic.return_value = 111.5
+        with (
+            patch("apps.proxy.live_proxy.input.manager.gevent.Timeout") as timeout,
+            patch.object(sm, "_refresh_runtime_stream_url", return_value=True),
+        ):
+            self.assertTrue(sm._refresh_retry_url())
+            timeout.assert_called_once_with(8.5, False)
+        self.assertEqual(sm._stalker_recovery.deadline, 120)
+
+    def test_skip_third_refresh_if_backoff_would_exhaust_budget(self):
+        sm = manager()
+        sm._on_packets_received(burst(0))
+        sm._record_connection_failure()
+        sm._record_connection_failure()
+        sm._stalker_recovery.deadline = time.monotonic() + 0.5
+        with patch("apps.proxy.live_proxy.input.manager.gevent.sleep") as sleep:
+            self.assertFalse(sm._retry_failed_link_refresh())
+            sleep.assert_not_called()
 
     def test_non_stalker_refresh_remains_best_effort(self):
         sm = manager()
