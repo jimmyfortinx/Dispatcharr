@@ -1,6 +1,7 @@
 from unittest.mock import patch
 
 import gevent
+import requests
 from django.test import TestCase
 
 from apps.channels.models import Stream
@@ -302,6 +303,44 @@ class StalkerPhase5PreviewTests(TestCase):
             "http://portal.example.com/stalker_portal/portal.php",
             "stale",
         )
+
+    def test_reconnect_retries_a_reset_on_a_new_socket_with_the_same_token(self):
+        portal = "http://portal.example.com/portal.php"
+        client = StalkerClient(server_url=portal, mac="00:1A:79:00:00:40")
+        client.token = "test-token"
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b'{"js":{"cmd":"ffmpeg http://media.example.com/live.ts"}}'
+        with patch.object(
+            requests.Session, "request", autospec=True,
+            side_effect=[requests.ConnectionError("reset"), response],
+        ) as request:
+            link = client.create_link(portal, "live", reconnect=True)
+        self.assertEqual(link, "http://media.example.com/live.ts")
+        first, second = request.call_args_list
+        self.assertIsNot(first.args[0], second.args[0])
+        for call in (first, second):
+            self.assertIsNot(call.args[0], client.session)
+            self.assertEqual(call.args[0].get_adapter(portal).max_retries.total, 0)
+            self.assertEqual(call.kwargs["headers"]["Authorization"], "Bearer test-token")
+            self.assertLessEqual(call.kwargs["timeout"], 2.0)
+
+    def test_slow_link_cannot_trigger_another_handshake_or_override_outer_deadline(self):
+        portal = "http://portal.example.com/portal.php"
+        client = StalkerClient(server_url=portal, mac="00:1A:79:00:00:40")
+        with (
+            patch.object(client, "prepare_playback_session"),
+            patch.object(client, "prepare_authenticated_session") as auth,
+            patch.object(client, "_request", side_effect=lambda *a, **kw: gevent.sleep(1)) as req,
+            patch("apps.m3u.stalker.RECONNECT_LINK_ATTEMPT_SECONDS", 0.03),
+        ):
+            with self.assertRaisesMessage(StalkerError, "transport budget exhausted"):
+                client.resolve_playback_url(portal, {"cmd": "live"}, reconnect=True)
+            self.assertEqual(req.call_count, 2)
+            with self.assertRaises(gevent.Timeout), gevent.Timeout(0.005):
+                client.resolve_playback_url(portal, {"cmd": "live"}, reconnect=True)
+            self.assertEqual(req.call_count, 3)
+            auth.assert_not_called()
 
     def test_reconnect_interrupts_slow_watchdog_before_requesting_link(self):
         portal = "http://portal.example.com/portal.php"

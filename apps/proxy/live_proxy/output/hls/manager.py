@@ -331,7 +331,9 @@ class HLSOutputManager:
                                 chunk_index, chunk, join_target
                             )
                             join_target = None
-                        for segment in segmenter.feed(chunk):
+                        segments = segmenter.feed(chunk)
+                        self._flush_reconnect_tail(force=bool(segments))
+                        for segment in segments:
                             self._store_segment(segment)
                             if not first_segment_stored:
                                 first_segment_stored = True
@@ -343,6 +345,7 @@ class HLSOutputManager:
                         prev_index = chunk_index
                     local_index = new_index
                 else:
+                    self._flush_reconnect_tail()
                     if self.ts_buffer.index > local_index + 20:
                         # Fell too far behind (slow consumer / provider burst):
                         # skip forward and mark the gap for the playlist. The
@@ -361,12 +364,19 @@ class HLSOutputManager:
         finally:
             logger.debug(f"[HLS:{self.channel_id}] Segmenter loop exited")
 
+    def _flush_reconnect_tail(self, force=False):
+        tail = self._replay.take_tail(force=force)
+        if tail is not None:
+            self._store_segment(tail, remember=False)
+
     def _cut_for_discontinuity(self, segmenter, reason="", reconnect=False):
         """Hard-cut the open segment; the next started segment is tagged."""
+        self._flush_reconnect_tail(force=True)
         tail = segmenter.flag_discontinuity()
-        if tail is not None:
+        if tail is not None and not (reconnect and tail.video_pid is not None and tail.last_group):
             self._store_segment(tail)
-        self._replay.boundary(reconnect)
+            tail = None
+        self._replay.boundary(reconnect, tail)
         logger.info(
             f"[HLS:{self.channel_id}] Discontinuity cut (reconnect={reconnect})"
             f"{f' ({reason})' if reason else ''}; next segment will be marked"
@@ -493,11 +503,12 @@ class HLSOutputManager:
         except Exception as e:
             logger.error(f"[HLS:{self.channel_id}] Error updating playlist state: {e}")
 
-    def _store_segment(self, segment):
+    def _store_segment(self, segment, *, remember=True):
         """Store one finished segment and refresh the playlist descriptor."""
         if not self.segment_buffer.put_chunk(segment.data):
             return
-        self._replay.published(segment)
+        if remember:
+            self._replay.published(segment)
         seq = self.segment_buffer.index
         self._window.append({
             "seq": seq,

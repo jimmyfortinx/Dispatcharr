@@ -118,6 +118,48 @@ class ReplayTests(SimpleTestCase):
         self.assertTrue(self.guard.drop_group(group(20, A), VIDEO_PID, 1))
         self.assertFalse(self.guard.drop_group(group(21, B), VIDEO_PID, 1))
 
+    def test_unpublished_overlap_replaced_from_keyframe_with_audio(self):
+        seg = TSSegmenter(target_duration=4, startup_keyframe_cuts=0, replay=self.guard)
+        audio = payload_packet(b"audio" * 30, 0x101)
+        old = TABLES + group(100, A) + audio
+        self.assertEqual(seg.feed(old + group(101, [5, 6, 7]) + audio), [])
+        self.guard.boundary(True, seg.flag_discontinuity())
+        self.assertIsNone(self.guard.take_tail())
+        resumed = TABLES + group(0, A) + audio + group(1, B) + audio
+        resumed += group(2, C) + group(3, D) + group(4, A) + group(5, B)
+        new = seg.feed(resumed)
+        tail = self.guard.take_tail()
+        self.assertEqual(tail.data, old)
+        self.assertEqual(tail.duration, 1)
+        self.assertTrue(new[0].discontinuity)
+        self.assertTrue(new[0].data.startswith(TABLES + group(1, B) + audio))
+        self.assertEqual(video_labels(tail.data + new[0].data), [*A, *B, *C, *D, *A])
+
+    def test_overlap_can_replace_whole_unpublished_tail(self):
+        seg = TSSegmenter(replay=self.guard)
+        seg.feed(TABLES + group(100, A)[:-188])
+        self.guard.boundary(True, seg.flag_discontinuity())
+        new = seg.feed(TABLES + group(0, A) + group(1, B))
+        self.assertIsNone(self.guard.take_tail(force=True))
+        self.assertTrue(new[0].discontinuity)
+        self.assertEqual(video_labels(new[0].data), list(A))
+
+    def test_partial_overlap_requires_every_known_picture_and_an_unpublished_tail(self):
+        for labels in ([1, 2, 99], [1, 2], [1, 2, 3]):
+            with self.subTest(labels=labels):
+                seg = TSSegmenter(replay=self.guard)
+                old = TABLES + group(100, labels)
+                seg.feed(old)
+                self.guard.boundary(True, seg.flag_discontinuity())
+                if labels == [1, 2, 3]:
+                    with patch("apps.proxy.live_proxy.output.hls.replay.time.monotonic",
+                               return_value=self.guard._started + 2.01):
+                        self.assertEqual(self.guard.take_tail().data, old)
+                new = seg.feed(TABLES + group(0, A) + group(1, B))
+                self.assertEqual(video_labels(new[0].data), list(A))
+                if labels != [1, 2, 3]:
+                    self.assertEqual(self.guard.take_tail().data, old)
+
     def test_never_jump_to_a_second_match_elsewhere(self):
         self.remember(group(0, A) + group(1, B) + group(2, C))
         self.assertTrue(self.guard.drop_group(group(20, A), VIDEO_PID, 1))

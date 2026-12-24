@@ -10,13 +10,14 @@ logger = get_logger()
 
 
 class HLSReplayGuard:
-    """Keep only payload fingerprints for published video, never another TS buffer."""
+    """Compare published fingerprints and at most one unpublished reconnect tail."""
 
     # Allow extra time only while verified repeats are catching up fast.
-    # Never sleep or buffer additional video to wait for a match.
+    # Never block the segmenter while waiting for a match.
     INITIAL_TRIM_SECONDS = 3.0
     MAX_TRIM_SECONDS = 8.0
     MIN_CATCHUP_RATE = 2.0
+    TAIL_WAIT_SECONDS = 2.0
 
     def __init__(self, channel_id):
         self.channel_id = channel_id
@@ -25,6 +26,9 @@ class HLSReplayGuard:
         self._next = None
         self._started = 0.0
         self._trimmed = 0.0
+
+        self._tail = None
+        self._tail_start = None
 
     def published(self, segment):
         if segment.discontinuity:
@@ -37,13 +41,54 @@ class HLSReplayGuard:
                 )
             )
 
-    def boundary(self, reconnect):
+    def boundary(self, reconnect, tail=None):
+        self._tail = tail
+        self._tail_start = None
+        if tail is not None:
+            self.published(tail)
+            offset, _ = tail.last_group
+            group = VideoReplayProbe.video_samples(memoryview(tail.data)[offset:], tail.video_pid)
+            if 3 <= len(group) <= len(self._history):
+                self._tail_start = len(self._history) - len(group)
         # No comparison across provider changes, ownership changes or skips.
         self._previous = tuple(self._history) if reconnect else ()
         self._history.clear()
         self._next = None
         self._started = time.monotonic()
         self._trimmed = 0.0
+
+    def take_tail(self, force=False):
+        """Release the old segment once the comparison ends or input stalls."""
+        if self._tail is None:
+            return None
+        if (not force and self._previous and self._tail_start is not None
+                and time.monotonic() - self._started < self.TAIL_WAIT_SECONDS):
+            return None
+        tail, self._tail = self._tail, None
+        self._tail_start = None
+        return tail
+
+    def _replace_partial_group(self, samples, elapsed):
+        # The first new pictures still depend on their keyframe. Keep the
+        # entire resumed group and remove only its unpublished old copy.
+        if self._tail is None or self._tail_start is None or elapsed >= self.TAIL_WAIT_SECONDS:
+            return False
+        overlap = len(self._previous) - self._tail_start
+        if self._previous[-1] is None:
+            overlap -= 1  # The disconnect interrupted the last PES.
+        if not 3 <= overlap < len(samples) or self._match(samples[:overlap]) != self._tail_start:
+            return False
+        offset, duration = self._tail.last_group
+        if duration == 0:
+            self._tail = None
+        else:
+            self._tail.data = self._tail.data[:offset]
+            self._tail.duration = duration
+        logger.info(
+            "[HLS:%s] Replaced unpublished partial group after reconnect (%d matched pictures)",
+            self.channel_id, overlap,
+        )
+        return True
 
     def drop_group(self, data, pid, duration):
         """Reject only a complete group ending immediately before a new keyframe."""
@@ -69,11 +114,12 @@ class HLSReplayGuard:
         samples = VideoReplayProbe.video_samples(data, pid)
         start = self._match(samples)
         if start is None:
-            logger.info(
-                "[HLS:%s] Keeping video after reconnect (no conclusive match, %d samples)",
-                self.channel_id,
-                len(samples),
-            )
+            if not self._replace_partial_group(samples, elapsed):
+                logger.info(
+                    "[HLS:%s] Keeping video after reconnect (no conclusive match, %d samples)",
+                    self.channel_id,
+                    len(samples),
+                )
             # Never resume trimming later in a programme after new material.
             self._previous = ()
             return False

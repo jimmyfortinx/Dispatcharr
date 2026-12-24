@@ -77,7 +77,7 @@ MIN_STARTUP_SEGMENT_SECONDS = 1.0
 class Segment:
     """One finished HLS media segment."""
 
-    __slots__ = ("data", "duration", "discontinuity", "video_pid", "media_offset")
+    __slots__ = ("data", "duration", "discontinuity", "video_pid", "media_offset", "last_group")
 
     def __init__(self, data, duration, discontinuity=False, video_pid=None, media_offset=0):
         self.data = data
@@ -85,6 +85,7 @@ class Segment:
         self.discontinuity = discontinuity
         self.video_pid = video_pid
         self.media_offset = media_offset
+        self.last_group = None
 
 
 class TSSegmenter:
@@ -114,6 +115,7 @@ class TSSegmenter:
         self._pending = bytearray()
         self._current = bytearray()
         self._media_offset = 0
+        self._last_group = None
         self._pat_packet = None
         self._pmt_packet = None
         self._pmt_sections = PsiSectionAssembler()
@@ -167,6 +169,7 @@ class TSSegmenter:
                 span = self._elapsed(self._seg_last_pts, self._seg_first_pts)
             if span > 0:
                 finished = self._finish_segment(span)
+                finished.last_group = self._last_group
         # Drop any un-finished remainder and wait for the next start point; the
         # PTS timeline may jump arbitrarily across the discontinuity.
         self._collecting = False
@@ -346,6 +349,8 @@ class TSSegmenter:
                         finished = self._finish_segment(self._extinf_duration(elapsed))
                         self._begin_segment(pts, opening_packet=packet, opening_params=found_in_packet)
                     else:
+                        if elapsed > 0:
+                            self._last_group = (len(self._current), elapsed)
                         self._note_pts(pts)
             elif pts is not None and self._collecting and self._segment_start_pts is not None:
                 # Keyframe drought: force a cut only once EXTINF would round
@@ -506,6 +511,7 @@ class TSSegmenter:
         # Only fingerprint provider packets. Cached parameter sets are
         # synthetic untimed PES packets and can differ between two cuts.
         self._media_offset = len(self._current)
+        self._last_group = (self._media_offset, 0.0) if opening_packet is not None else None
         self._segment_start_pts = pts
         self._seg_first_pts = pts
         self._seg_last_pts = pts

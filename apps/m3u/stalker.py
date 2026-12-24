@@ -40,6 +40,7 @@ DEFAULT_USER_AGENT = (
 
 
 RECONNECT_WATCHDOG_SECONDS = 1.0
+RECONNECT_LINK_ATTEMPT_SECONDS = 2.0
 
 # How many times create_link is asked before a malformed link is rejected,
 # and how long those retries may take in total.
@@ -981,13 +982,13 @@ class StalkerClient:
         )
         return any(marker in message for marker in refresh_markers)
 
-    def _resolve_playback_url_once(self, portal_url, channel_metadata, allow_malformed=False):
+    def _resolve_playback_url_once(self, portal_url, channel_metadata, allow_malformed, reconnect):
         cached_cmd = str(channel_metadata.get("cmd") or "").strip()
         cached_cmd_error = None
 
         if cached_cmd:
             try:
-                return self._create_link_for_playback(portal_url, cached_cmd, allow_malformed)
+                return self._create_link_for_playback(portal_url, cached_cmd, allow_malformed, reconnect)
             except StalkerMalformedLinkError:
                 raise
             except StalkerError as exc:
@@ -1005,9 +1006,11 @@ class StalkerClient:
             raise StalkerError("Stalker stream is missing a usable live command.")
         if cached_cmd_error is not None and fresh_cmd == cached_cmd:
             raise cached_cmd_error
-        return self._create_link_for_playback(portal_url, fresh_cmd, allow_malformed)
+        return self._create_link_for_playback(portal_url, fresh_cmd, allow_malformed, reconnect)
 
-    def _create_link_for_playback(self, portal_url, cmd, allow_malformed):
+    def _create_link_for_playback(self, portal_url, cmd, allow_malformed, reconnect):
+        if reconnect:
+            return self.create_link(portal_url, cmd, allow_malformed=allow_malformed, reconnect=True)
         if allow_malformed:
             return self.create_link(portal_url, cmd, allow_malformed=True)
         return self.create_link(portal_url, cmd)
@@ -1106,7 +1109,40 @@ class StalkerClient:
 
         return str(channel_metadata.get("cmd") or "").strip()
 
-    def create_link(self, portal_url, cmd, allow_malformed=False):
+    def _reconnect_link_request(self, request_url, started):
+        """Keep authentication, but never reuse a socket idle during playback."""
+        for attempt in (1, 2):
+            now = time.monotonic()
+            remaining = CREATE_LINK_RETRY_BUDGET_SECONDS - (now - started)
+            if remaining <= 0:
+                break
+            limit = min(self.timeout, RECONNECT_LINK_ATTEMPT_SECONDS, remaining)
+            outcome = "deadline"
+            try:
+                # The default adapter has no implicit retries. An outer
+                # recovery timeout must still interrupt either attempt.
+                with requests.Session() as session, gevent.Timeout(limit, False):
+                    session.trust_env = self.session.trust_env
+                    session.cookies = self.session.cookies
+                    result = self._request(
+                        "GET", request_url, with_auth=True, session=session, timeout=limit
+                    )
+                    outcome = "success"
+                    return result
+            except StalkerError as exc:
+                if not isinstance(exc.__cause__, (requests.ConnectionError, requests.Timeout)):
+                    outcome = "portal error"
+                    raise
+                outcome = type(exc.__cause__).__name__
+            finally:
+                logger.info(
+                    "Stalker reconnect create_link on fresh socket: attempt %d, %s in %.3fs",
+                    attempt, outcome, time.monotonic() - now,
+                )
+        # Transport failures do not invalidate the portal token.
+        raise StalkerError("Stalker reconnect transport budget exhausted.")
+
+    def create_link(self, portal_url, cmd, allow_malformed=False, *, reconnect=False):
         normalized_cmd = str(cmd or "").strip()
         if not normalized_cmd:
             raise StalkerError("Stalker stream is missing the source command.")
@@ -1141,7 +1177,10 @@ class StalkerClient:
                     break
                 request_kwargs["timeout"] = min(self.timeout, remaining)
             try:
-                payload = self._request("GET", request_url, with_auth=True, **request_kwargs)
+                if reconnect:
+                    payload = self._reconnect_link_request(request_url, started)
+                else:
+                    payload = self._request("GET", request_url, with_auth=True, **request_kwargs)
                 resolved_url = self._extract_create_link_url(payload)
             except StalkerError:
                 if attempt == 1:
@@ -1175,7 +1214,7 @@ class StalkerClient:
                 self.prepare_playback_session(portal_url, reconnect=True)
             else:
                 self.prepare_playback_session(portal_url)
-            return self._resolve_playback_url_once(portal_url, channel_metadata, allow_malformed)
+            return self._resolve_playback_url_once(portal_url, channel_metadata, allow_malformed, reconnect)
         except StalkerMalformedLinkError:
             raise
         except StalkerError as exc:
@@ -1193,7 +1232,7 @@ class StalkerClient:
                 self.prepare_authenticated_session(portal_url)
             else:
                 self.prepare_playback_session(portal_url)
-            return self._resolve_playback_url_once(portal_url, channel_metadata, allow_malformed)
+            return self._resolve_playback_url_once(portal_url, channel_metadata, allow_malformed, reconnect)
 
     def resolve_vod_playback_url(self, portal_url, cmd, series=None):
         try:
