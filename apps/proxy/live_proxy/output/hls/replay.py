@@ -12,16 +12,19 @@ logger = get_logger()
 class HLSReplayGuard:
     """Keep only payload fingerprints for published video, never another TS buffer."""
 
-    # Give a reconnect burst a short chance to catch up, without holding
-    # the segmenter or delaying a normal playlist update.
-    MAX_TRIM_SECONDS = 3.0
+    # Allow extra time only while verified repeats are catching up fast.
+    # Never sleep or buffer additional video to wait for a match.
+    INITIAL_TRIM_SECONDS = 3.0
+    MAX_TRIM_SECONDS = 8.0
+    MIN_CATCHUP_RATE = 2.0
 
     def __init__(self, channel_id):
         self.channel_id = channel_id
         self._history = deque(maxlen=4096)
         self._previous = ()
         self._next = None
-        self._deadline = 0.0
+        self._started = 0.0
+        self._trimmed = 0.0
 
     def published(self, segment):
         if segment.discontinuity:
@@ -39,19 +42,27 @@ class HLSReplayGuard:
         self._previous = tuple(self._history) if reconnect else ()
         self._history.clear()
         self._next = None
-        self._deadline = time.monotonic() + self.MAX_TRIM_SECONDS
+        self._started = time.monotonic()
+        self._trimmed = 0.0
 
     def drop_group(self, data, pid, duration):
         """Reject only a complete group ending immediately before a new keyframe."""
         if not self._previous:
             return False
+        elapsed = time.monotonic() - self._started
         if (
             not 0 < duration <= VideoReplayProbe.HISTORY_SECONDS
-            or time.monotonic() >= self._deadline
+            or elapsed >= self.MAX_TRIM_SECONDS
+            or (
+                elapsed >= self.INITIAL_TRIM_SECONDS
+                and self._trimmed < self.MIN_CATCHUP_RATE * elapsed
+            )
         ):
             logger.info(
-                "[HLS:%s] Reconnect replay check stopped (timing limit)",
+                "[HLS:%s] Reconnect replay check stopped (timing limit, %.3fs trimmed in %.3fs)",
                 self.channel_id,
+                self._trimmed,
+                elapsed,
             )
             self._previous = ()
             return False
@@ -67,6 +78,7 @@ class HLSReplayGuard:
             self._previous = ()
             return False
         self._next = start + len(samples)
+        self._trimmed += duration
         logger.info(
             "[HLS:%s] Dropped %.3fs of matched video after reconnect (%d samples)",
             self.channel_id,

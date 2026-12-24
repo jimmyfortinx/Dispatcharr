@@ -123,6 +123,25 @@ class ReplayTests(SimpleTestCase):
         self.assertTrue(self.guard.drop_group(group(20, A), VIDEO_PID, 1))
         self.assertFalse(self.guard.drop_group(group(21, C), VIDEO_PID, 1))
 
+    def test_only_fast_confirmed_bursts_extend_the_budget(self):
+        history = group(0, A) + group(4, B) + group(8, C) + group(12, D)
+        with patch(
+            "apps.proxy.live_proxy.output.hls.replay.time.monotonic",
+            side_effect=[0, 1, 2, 3.5, 8],
+        ):
+            self.remember(history)
+            self.assertTrue(self.guard.drop_group(group(0, A), VIDEO_PID, 4))
+            self.assertTrue(self.guard.drop_group(group(4, B), VIDEO_PID, 4))
+            self.assertTrue(self.guard.drop_group(group(8, C), VIDEO_PID, 4))
+            self.assertFalse(self.guard.drop_group(group(12, D), VIDEO_PID, 4))
+        with patch(
+            "apps.proxy.live_proxy.output.hls.replay.time.monotonic",
+            side_effect=[0, 2, 3.5],
+        ):
+            self.remember(history)
+            self.assertTrue(self.guard.drop_group(group(0, A), VIDEO_PID, 4))
+            self.assertFalse(self.guard.drop_group(group(4, B), VIDEO_PID, 4))
+
     def test_no_trim_on_slow_reconnect_switch_or_audio(self):
         with patch(
             "apps.proxy.live_proxy.output.hls.replay.time.monotonic", side_effect=[0, 3]
