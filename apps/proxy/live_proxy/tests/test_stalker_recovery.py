@@ -1,0 +1,154 @@
+"""Regression tests for bursty Stalker inputs and bounded provider failover."""
+
+import time
+from unittest.mock import patch
+
+import gevent
+from django.test import SimpleTestCase
+
+from apps.proxy.live_proxy.input.stalker_recovery import StalkerRecovery
+from apps.proxy.live_proxy.tests.test_health_reconnect import _make_manager
+from apps.proxy.live_proxy.tests.test_hls_replay import TABLES, group
+from apps.proxy.live_proxy.ts_clock import PTS_WRAP_SECONDS
+
+
+def burst(start, count=30, offset=0):
+    return TABLES + b"".join(
+        group(start + i, range(offset + i * 4, offset + i * 4 + 4))
+        for i in range(count)
+    )
+
+
+def manager():
+    return _make_manager(
+        _stalker_recovery=StalkerRecovery(),
+        _stable_connection_threshold=10,
+        max_retries=5,
+        connection_start_time=100,
+        last_data_time=109.602,
+        last_transport_failure={"reason": "chunk_read_timeout"},
+        consecutive_read_timeouts=2,
+        fast_reconnect_timeout_threshold=2,
+        _connection_awaiting_data=False,
+        _last_upstream_status=None,
+        advanced_stream_analysis=False,
+        input_headers={},
+    )
+
+
+class StalkerRecoveryTests(SimpleTestCase):
+    def test_selects_only_stalker_and_resets_when_switching_inputs(self):
+        sm = manager()
+        with patch(
+            "apps.proxy.live_proxy.input.manager.Stream.objects.filter"
+        ) as streams:
+            streams.return_value.exists.side_effect = [True, False]
+            sm._configure_stalker_recovery()
+            streams.assert_called_once_with(pk=100, m3u_account__account_type="STALKER")
+            sm.buffer.on_packets_received(burst(0))
+            sm._configure_stalker_recovery()
+            self.assertTrue(sm._prefer_same_stream())
+            sm.current_stream_id = 200
+            sm._configure_stalker_recovery()
+            self.assertFalse(sm._prefer_same_stream())
+            self.assertIsNone(sm.buffer.on_packets_received)
+
+    def test_recovery_fails_over_when_budget_runs_out_during_backoff(self):
+        sm = manager()
+        sm._on_packets_received(burst(0))
+        sm._record_connection_failure()
+        sm._stalker_recovery.deadline = time.monotonic() - 1
+        with patch.object(sm, "_refresh_runtime_stream_url") as refresh:
+            self.assertFalse(sm._refresh_retry_url())
+            refresh.assert_not_called()
+
+    def test_fast_dump_counts_video_instead_of_wall_time(self):
+        sm = manager()
+        data = burst(PTS_WRAP_SECONDS - 4)
+        for i in range(0, len(data), 188 * 3):
+            sm._on_packets_received(data[i : i + 188 * 3])
+        self.assertAlmostEqual(sm._stable_connection_time(), 29.75)
+        self.assertTrue(sm._should_trigger_fast_reconnect())
+
+    def test_repeated_payload_with_reset_clock_is_not_stable(self):
+        sm = manager()
+        sm._on_packets_received(burst(12))
+        sm._stalker_recovery.opened()
+        sm._on_packets_received(burst(0))
+        sm.last_data_time = 150
+        self.assertEqual(sm._stable_connection_time(), 0)
+        sm._on_packets_received(burst(1000, count=2, offset=121))
+        self.assertAlmostEqual(sm._stable_connection_time(), 1.75)
+
+    def test_no_video_or_non_stalker_keeps_normal_rules(self):
+        sm = manager()
+        sm._on_packets_received(TABLES)
+        self.assertFalse(sm._prefer_same_stream())
+        self.assertFalse(sm._should_trigger_fast_reconnect())
+        sm._stalker_recovery = None
+        self.assertAlmostEqual(sm._stable_connection_time(), 9.602)
+
+    def test_initial_startup_silence_switches_but_a_reopen_retries(self):
+        sm = manager()
+        sm.healthy = True
+        sm._request_startup_stream_switch(now=120)
+        self.assertTrue(sm.needs_stream_switch)
+        sm.needs_stream_switch = False
+        sm._on_packets_received(burst(0))
+        sm._stalker_recovery.opened()
+        sm._request_startup_stream_switch(now=120)
+        self.assertTrue(sm.needs_reconnect)
+        self.assertFalse(sm.needs_stream_switch)
+
+    def test_portal_refresh_and_socket_share_a_deadline(self):
+        sm = manager()
+        sm._on_packets_received(burst(0))
+        sm._record_connection_failure()
+        state = sm._stalker_recovery
+        state.deadline = time.monotonic() + 0.02
+        with patch.object(
+            sm, "_refresh_runtime_stream_url", side_effect=lambda **kw: gevent.sleep(1)
+        ):
+            self.assertFalse(sm._refresh_retry_url())
+        self.assertEqual(state.remaining(), 0)
+        state.opened()
+        sm.socket = object()
+        self.assertFalse(sm.fetch_chunk())
+        self.assertTrue(sm.needs_reconnect)
+        sm._clear_connection_failure_history()
+        self.assertIsNone(state.remaining())
+
+    def test_real_retry_loop_replay_cannot_reset_budget(self):
+        sm = manager()
+        opens = []
+
+        def establish():
+            sm._stalker_recovery.opened()
+            sm.connected = True
+            opens.append(sm.current_stream_id)
+            return True
+
+        def process():
+            sm._on_packets_received(burst(10 * len(opens)))
+            sm.needs_reconnect = True
+            sm.connected = False
+
+        with (
+            patch.object(sm, "_monitor_health"),
+            patch.object(sm, "_ensure_owner_or_stop", return_value=True),
+            patch.object(sm, "_close_all_connections"),
+            patch.object(sm, "_close_socket"),
+            patch.object(sm, "_establish_http_connection", side_effect=establish),
+            patch.object(sm, "_refresh_runtime_stream_url") as refresh,
+            patch.object(sm, "_process_stream_data", side_effect=process),
+            patch.object(
+                sm, "_try_next_stream_with_cooldown", return_value=False
+            ) as switch,
+            patch("apps.proxy.live_proxy.input.manager.gevent.sleep"),
+            patch("apps.proxy.live_proxy.input.manager.log_system_event"),
+            patch("apps.proxy.live_proxy.input.manager.close_old_connections"),
+        ):
+            sm.run()
+        self.assertEqual(opens, [100, 100, 100])
+        self.assertEqual(refresh.call_count, 2)
+        switch.assert_called_once()

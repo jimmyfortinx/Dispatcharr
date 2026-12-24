@@ -435,24 +435,37 @@ class VideoReplayProbe:
         clock because the segment's first PCR can precede its first keyframe.
         Keep a gap for any incomplete sample so a partial match cannot trim it.
         """
-        from .ts_clock import extract_pts
-
         probe = cls()
         samples = []
         for start in range(0, len(data) - TS_PACKET_SIZE + 1, TS_PACKET_SIZE):
             if ((data[start + 1] & 0x1F) << 8 | data[start + 2]) != video_pid:
                 continue
             if data[start + 1] & 0x40:
-                pts = extract_pts(data[start:start + TS_PACKET_SIZE])
-                probe._pcr = round(pts * PCR_HZ) if pts is not None else None
                 samples.append(None)
-            if probe._pcr is None:
-                continue
-            sample = probe._sample_video(data, start)
+            sample = probe.timed_video_sample(data, start)
             if sample is not None:
                 samples[-1] = sample
-                probe._pcr = None
         return samples
+
+    def timed_video_sample(self, data, start):
+        """Follow a video PES across packet batches, using PTS instead of PCR."""
+        if data[start] != TS_SYNC_BYTE:
+            self._pcr = None
+            return None
+        if data[start + 1] & 0x40:
+            from .ts_clock import extract_pts
+
+            pid = ((data[start + 1] & 0x1F) << 8) | data[start + 2]
+            if self._video_pid is not None and pid != self._video_pid:
+                return None
+            pts = extract_pts(data[start:start + TS_PACKET_SIZE])
+            self._pcr = round(pts * PCR_HZ) if pts is not None else None
+        if self._pcr is None:
+            return None
+        sample = self._sample_video(data, start)
+        if sample is not None:
+            self._pcr = None
+        return sample
 
     def _sample_video(self, data, start):
         flags = data[start + 3]

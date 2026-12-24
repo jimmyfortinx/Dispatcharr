@@ -10,11 +10,13 @@ import re
 import json
 from typing import Optional, List
 from collections import deque
-from django.db import connection, close_old_connections
+from django.db import DatabaseError, connection, close_old_connections
 from django.shortcuts import get_object_or_404
 from urllib3.exceptions import ReadTimeoutError
 from apps.proxy.config import TSConfig as Config
 from apps.channels.models import Channel, Stream
+from apps.m3u.models import M3UAccount
+from .stalker_recovery import StalkerRecovery
 from ..utils import log_system_event
 from .ingest_lag import (
     ADOPT_CUSHION_SECONDS,
@@ -58,6 +60,8 @@ class StreamManager:
     # Advanced stream analysis state. None means the feature is off, and
     # __init__ replaces it only when the setting is on.
     ingest_lag = None
+    _stalker_recovery = None
+    _checked_stalker_stream = None
     # VLC has no end-of-probe marker. Buffer its stream info and write the DB
     # once stderr has been quiet this long, and again when the reader exits.
     _VLC_DB_FLUSH_DELAY = 1.5
@@ -118,8 +122,8 @@ class StreamManager:
         self.buffering_timeout_error_stream_id = self._NO_BUFFERING_TIMEOUT_ERROR
         # Store worker_id for ownership checks
         self.worker_id = worker_id
-        # Tracker, timers, and the socket hook only when advanced stream analysis
-        # is on. The off path must not allocate or sample PTS.
+        # The lag tracker and timers require advanced analysis. Native Stalker
+        # inputs can also use the packet hook independently for recovery.
         if self.advanced_stream_analysis:
             self.new_client_behind_seconds = ConfigHelper.new_client_behind_seconds()
             self.cushion_trip_seconds = IngestLagTracker.cushion_trip_seconds(
@@ -494,6 +498,60 @@ class StreamManager:
             )
             self.transcode = False
 
+    def _configure_stalker_recovery(self):
+        """Check the account once per input, never on the socket hot path."""
+        stream_id = self.current_stream_id
+        if self.transcode or not stream_id:
+            self._checked_stalker_stream = None
+            self._stalker_recovery = None
+            return
+        if self._checked_stalker_stream == stream_id:
+            return
+        self._stalker_recovery = None
+        try:
+            stalker = Stream.objects.filter(
+                pk=stream_id, m3u_account__account_type=M3UAccount.Types.STALKER
+            ).exists()
+        except (DatabaseError, TypeError, ValueError) as exc:
+            logger.warning("Could not check Stalker recovery for channel %s: %s", self.channel_id, exc)
+            return
+        if stream_id != self.current_stream_id:
+            return
+        self._checked_stalker_stream = stream_id
+        if stalker:
+            self._stalker_recovery = StalkerRecovery()
+            self.buffer.on_packets_received = self._on_packets_received
+        elif not self.advanced_stream_analysis:
+            self.buffer.on_packets_received = None
+
+    def _prefer_same_stream(self):
+        recovery = self._stalker_recovery
+        return recovery is not None and recovery.established
+
+    def _recovery_exhausted(self):
+        recovery = self._stalker_recovery
+        return self._prefer_same_stream() and (
+            self.retry_count > recovery.MAX_RETRIES or recovery.remaining() == 0
+        )
+
+    def _refresh_retry_url(self):
+        """Bound portal resolution as well as the subsequent wait for media."""
+        recovery = self._stalker_recovery
+        remaining = recovery.remaining() if recovery else None
+        if remaining is None:
+            self._refresh_runtime_stream_url(reason="retry")
+            return True
+        if self._recovery_exhausted():
+            return False
+        logger.info(
+            "Stalker recovery for channel %s: retry %d/%d, %.2fs remaining",
+            self.channel_id, self.retry_count, recovery.MAX_RETRIES, remaining,
+        )
+        with gevent.Timeout(remaining, False):
+            self._refresh_runtime_stream_url(reason="retry")
+            return recovery.remaining() > 0
+        return False
+
     def _record_connection_failure(self):
         """Record a failure; reset the counter if the last one was long ago."""
         now = time.time()
@@ -502,11 +560,15 @@ class StreamManager:
             and (now - self._last_failure_time) > self._retry_window_seconds
         ):
             self.retry_count = 0
+        if self._stalker_recovery:
+            self._stalker_recovery.failed()
         self._last_failure_time = now
         self.retry_count += 1
         return self.retry_count
 
     def _clear_connection_failure_history(self):
+        if self._stalker_recovery:
+            self._stalker_recovery.deadline = None
         self.retry_count = 0
         self._last_failure_time = None
 
@@ -538,7 +600,10 @@ class StreamManager:
         if getattr(self, '_stable_noted_connection_start', None) == connection_start:
             return False
 
-        healthy_for = buffering_start - connection_start
+        healthy_for = (
+            self._stable_connection_time() if self._prefer_same_stream()
+            else buffering_start - connection_start
+        )
         if healthy_for < self._stable_connection_threshold:
             return False
 
@@ -943,7 +1008,10 @@ class StreamManager:
                     if not self._ensure_owner_or_stop():
                         break
                     if self.retry_count > 0:
-                        self._refresh_runtime_stream_url(reason="retry")
+                        if not self._refresh_retry_url():
+                            logger.warning("Stalker recovery exhausted for channel %s", self.channel_id)
+                            url_failed = True
+                            break
                         self.stream_type = detect_stream_type(self.url)
                         self._apply_transport_mode_override()
 
@@ -1007,9 +1075,16 @@ class StreamManager:
                             if self.needs_stream_switch:
                                 logger.info(f"Stream needs to switch after {connection_duration:.1f} seconds for channel: {self.channel_id}")
                                 break  # Exit to switch streams
-                            if connection_duration >= stable_threshold:
+                            stable_duration = connection_duration
+                            if self._stalker_recovery:
+                                stable_duration = self._stable_connection_time()
                                 logger.info(
-                                    f"Stream was stable for {connection_duration:.1f} seconds, "
+                                    "Stalker connection for channel %s: %.3fs fresh video, %.3fs elapsed",
+                                    self.channel_id, self._stalker_recovery.seconds, connection_duration,
+                                )
+                            if stable_duration >= stable_threshold:
+                                logger.info(
+                                    f"Stream was stable for {stable_duration:.1f} seconds, "
                                     f"resetting switch rotation state for channel: {self.channel_id}"
                                 )
                                 self._note_stable_connection()
@@ -1045,6 +1120,10 @@ class StreamManager:
                             refusal_switch = True
                             continue
 
+                        if self._recovery_exhausted():
+                            logger.warning("Stalker recovery exhausted for channel %s", self.channel_id)
+                            url_failed = True
+                            continue
                         if failures >= self.max_retries:
                             url_failed = True
                             logger.warning(
@@ -1084,6 +1163,10 @@ class StreamManager:
                             return
                         failures = self._record_connection_failure()
 
+                        if self._recovery_exhausted():
+                            logger.warning("Stalker recovery exhausted for channel %s", self.channel_id)
+                            url_failed = True
+                            continue
                         if failures >= self.max_retries:
                             url_failed = True
 
@@ -1271,6 +1354,8 @@ class StreamManager:
 
     def _establish_transcode_connection(self):
         """Establish a connection using transcoding"""
+        self._checked_stalker_stream = None
+        self._stalker_recovery = None
         try:
             logger.debug(f"Building transcode command for channel {self.channel_id}")
 
@@ -1931,6 +2016,8 @@ class StreamManager:
         when a burst settles (and while idle after that). Runs on the reading
         greenlet, outside the buffer lock.
         """
+        if self._stalker_recovery:
+            self._stalker_recovery.feed(packet_data)
         tracker = self.ingest_lag
         if tracker is None:
             return
@@ -2273,7 +2360,11 @@ class StreamManager:
                             failed_stream_id = self.current_stream_id
                             previous_stream = {}
                             self._note_stable_before_buffering()
-                            if failover_async:
+                            if self._prefer_same_stream() and not self.needs_stream_switch:
+                                self.needs_reconnect = True
+                                self._buffering_failover_retry_at = now + self.buffering_timeout
+                                switched_after_buffering_timeout = True
+                            elif failover_async:
                                 # Ingest detection evaluates several times a second.
                                 # Hold the retry gate for this attempt so later
                                 # evaluations do not log or spawn until it ends.
@@ -2769,6 +2860,12 @@ class StreamManager:
                 logger.info(f"Channel {self.channel_id} has no clients - not opening the upstream")
                 return False
 
+            self._configure_stalker_recovery()
+            if self._stalker_recovery:
+                if self._stalker_recovery.established:
+                    self._reset_ingest_lag()
+                self._stalker_recovery.opened()
+                self.consecutive_read_timeouts = 0
             # Use HTTPStreamReader to fetch stream and pipe to a readable file descriptor
             # This allows us to use the same fetch_chunk() path as transcode
             from .http_streamer import HTTPStreamReader
@@ -2882,6 +2979,8 @@ class StreamManager:
         self.connected = False
 
     def _stable_connection_time(self):
+        if self._prefer_same_stream():
+            return self._stalker_recovery.seconds
         connection_start_time = getattr(self, 'connection_start_time', 0) or 0
         if connection_start_time <= 0:
             return 0.0
@@ -2899,7 +2998,7 @@ class StreamManager:
             return False
 
         stable_time = self._stable_connection_time()
-        return stable_time >= ConfigHelper.min_stable_time_before_reconnect()
+        return self._prefer_same_stream() or stable_time >= ConfigHelper.min_stable_time_before_reconnect()
 
     def _transport_shutdown_expected(self):
         """Return True when read errors are a normal side effect of shutdown."""
@@ -3123,6 +3222,8 @@ class StreamManager:
                 if stream_id != previous_stream_id:
                     self.buffering_timeout_error_stream_id = self._NO_BUFFERING_TIMEOUT_ERROR
 
+            self._stalker_recovery = None
+            self._checked_stalker_stream = None
             # Reset retry counter to allow immediate reconnect
             self._clear_connection_failure_history()
             self.buffering_recovery_attempts = 0
@@ -3280,6 +3381,11 @@ class StreamManager:
         """Ask the main loop to try the next stream. One request per attempt."""
         if self.needs_stream_switch or self.url_switching or not self.running:
             return False
+        if self._prefer_same_stream():
+            if self.needs_reconnect:
+                return False
+            self.needs_reconnect = True
+            return True
         now = time.time() if now is None else now
         timeout = ConfigHelper.stream_startup_timeout()
         silent_for = now - self.last_data_time
@@ -3358,11 +3464,10 @@ class StreamManager:
                         now - self.last_health_action_time > action_cooldown):
 
                         # Calculate stability to decide on action type
-                        connection_start_time = getattr(self, 'connection_start_time', 0)
-                        stable_time = self.last_data_time - connection_start_time if connection_start_time > 0 else 0
+                        stable_time = self._stable_connection_time()
 
                         stable_threshold = ConfigHelper.min_stable_time_before_reconnect()
-                        if stable_time >= stable_threshold:  # Stream was stable, try reconnect first
+                        if stable_time >= stable_threshold or self._prefer_same_stream():
                             if not self.needs_reconnect:
                                 self._record_transport_failure(
                                     "health_monitor_inactive",
@@ -3376,11 +3481,11 @@ class StreamManager:
                                     stable_time=round(stable_time, 3),
                                     timeout_threshold=timeout_threshold,
                                 )
-                                logger.info(f"Setting reconnect flag for stable stream (stable for {stable_time:.1f}s) for channel {self.channel_id}")
+                                logger.info(f"Requesting same-stream recovery (stable for {stable_time:.1f}s) for channel {self.channel_id}")
                                 self.needs_reconnect = True
                                 self.last_health_action_time = now
                         else:
-                            # Stream wasn't stable, suggest stream switch
+                            # No established Stalker input or stable connection.
                             if not self.needs_stream_switch:
                                 self._record_transport_failure(
                                     "health_monitor_unstable_stream",
@@ -3654,6 +3759,15 @@ class StreamManager:
             # wake at stream_startup_timeout so the read loop can switch
             # without sitting through a full chunk timeout past the deadline.
             chunk_timeout = ConfigHelper.chunk_timeout()
+            recovery = self._stalker_recovery
+            if recovery and recovery.deadline is not None and recovery.seconds < 1.0:
+                # Allow a healthy stream to continue after the deadline, but
+                # neither null packets nor replay alone can keep a retry alive.
+                remaining = recovery.remaining()
+                if remaining <= 0:
+                    self.needs_reconnect = True
+                    return False
+                chunk_timeout = min(chunk_timeout, remaining)
             if self._startup_switch_enabled() and not self.needs_stream_switch:
                 if self._startup_no_data_switch_due():
                     self._request_startup_stream_switch()
