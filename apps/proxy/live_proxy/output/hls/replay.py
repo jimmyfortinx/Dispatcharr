@@ -22,6 +22,7 @@ class HLSReplayGuard:
     def __init__(self, channel_id):
         self.channel_id = channel_id
         self._history = deque(maxlen=4096)
+        self._confirmed_join = False
         self._previous = ()
         self._next = None
         self._started = 0.0
@@ -31,8 +32,10 @@ class HLSReplayGuard:
         self._tail_start = None
 
     def published(self, segment):
-        if segment.discontinuity:
-            self._history.clear()
+        if segment.discontinuity or self._confirmed_join:
+            if not (segment.discontinuity and self._confirmed_join):
+                self._history.clear()
+            self._confirmed_join = False
             self._previous = ()
         if segment.video_pid is not None:
             self._history.extend(
@@ -53,6 +56,7 @@ class HLSReplayGuard:
         # No comparison across provider changes, ownership changes or skips.
         self._previous = tuple(self._history) if reconnect else ()
         self._history.clear()
+        self._confirmed_join = False
         self._next = None
         self._started = time.monotonic()
         self._trimmed = 0.0
@@ -68,6 +72,16 @@ class HLSReplayGuard:
         self._tail_start = None
         return tail
 
+    def _carry_history(self, end, offset):
+        # A second burst can reach past the preceding reconnect. Only carry
+        # an unbroken, verified join. Translate old PTS into the new clock so
+        # the age and timing checks still work after a provider clock reset.
+        self._history.extend(
+            (sample[0], sample[1] + offset) if sample is not None else None
+            for sample in self._previous[:end]
+        )
+        self._confirmed_join = True
+
     def _replace_partial_group(self, samples, elapsed):
         # The first new pictures still depend on their keyframe. Keep the
         # entire resumed group and remove only its unpublished old copy.
@@ -78,6 +92,7 @@ class HLSReplayGuard:
             overlap -= 1  # The disconnect interrupted the last PES.
         if not 3 <= overlap < len(samples) or self._match(samples[:overlap]) != self._tail_start:
             return False
+        self._carry_history(self._tail_start, samples[0][1] - self._previous[self._tail_start][1])
         offset, duration = self._tail.last_group
         if duration == 0:
             self._tail = None
@@ -124,6 +139,9 @@ class HLSReplayGuard:
             self._previous = ()
             return False
         self._next = start + len(samples)
+        if self._next == len(self._previous):
+            self._carry_history(self._next, samples[0][1] - self._previous[start][1])
+            self._previous = ()
         self._trimmed += duration
         logger.info(
             "[HLS:%s] Dropped %.3fs of matched video after reconnect (%d samples)",

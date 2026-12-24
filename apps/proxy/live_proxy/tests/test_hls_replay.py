@@ -144,6 +144,33 @@ class ReplayTests(SimpleTestCase):
         self.assertTrue(new[0].discontinuity)
         self.assertEqual(video_labels(new[0].data), list(A))
 
+    def test_burst_can_reach_before_previous_partial_join_after_clock_reset(self):
+        seg = TSSegmenter(replay=self.guard)
+        for segment in seg.feed(TABLES + group(200, A) + group(201, [5, 6, 7])):
+            self.guard.published(segment)
+        self.guard.boundary(True, seg.flag_discontinuity())
+        resumed = seg.feed(TABLES + group(0, B) + group(1, C))
+        self.assertIsNone(self.guard.take_tail(force=True))
+        self.guard.published(resumed[0])
+        self.guard.boundary(True, seg.flag_discontinuity())
+        self.assertTrue(self.guard.drop_group(group(10, A), VIDEO_PID, 1))
+        self.assertTrue(self.guard.drop_group(group(11, B), VIDEO_PID, 1))
+        self.assertTrue(self.guard.drop_group(group(12, C), VIDEO_PID, 1))
+        self.assertFalse(self.guard.drop_group(group(13, D), VIDEO_PID, 1))
+
+    def test_complete_join_preserves_history_only_until_a_switch(self):
+        self.remember(group(200, A) + group(201, B))
+        self.assertTrue(self.guard.drop_group(group(0, B), VIDEO_PID, 1))
+        self.guard.published(Segment(group(1, C), 1, discontinuity=True, video_pid=VIDEO_PID))
+        self.guard.boundary(True)
+        self.assertTrue(self.guard.drop_group(group(300, A), VIDEO_PID, 1))
+        self.assertTrue(self.guard.drop_group(group(301, B), VIDEO_PID, 1))
+        self.assertTrue(self.guard.drop_group(group(302, C), VIDEO_PID, 1))
+        self.guard.boundary(False)
+        self.guard.published(Segment(group(303, D), 1, discontinuity=True, video_pid=VIDEO_PID))
+        self.guard.boundary(True)
+        self.assertFalse(self.guard.drop_group(group(304, A), VIDEO_PID, 1))
+
     def test_partial_overlap_requires_every_known_picture_and_an_unpublished_tail(self):
         for labels in ([1, 2, 99], [1, 2], [1, 2, 3]):
             with self.subTest(labels=labels):
