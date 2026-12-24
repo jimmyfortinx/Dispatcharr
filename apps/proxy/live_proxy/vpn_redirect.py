@@ -18,19 +18,19 @@ from apps.channels.models import Channel
 from apps.m3u.connection_pool import release_profile_slot, reserve_profile_slot
 from apps.m3u.models import M3UAccount
 from apps.m3u.utils import get_allowed_m3u_profiles
+from apps.proxy.config import TSConfig
 from apps.proxy.utils import check_user_stream_limits
 from core.models import is_vpn_redirect_profile
+from core.utils import ACCEPT_MPEGTS
 from dispatcharr.utils import get_client_ip
 
 from . import relay
 from .server import ProxyServer
-from .slot_release import redis_getdel
 from .utils import get_logger, posix_spawn_proc
 
 logger = get_logger()
 SESSION_TTL = 90  # Idle time allowed for the player to reconnect.
 LEASE_TTL = 30
-CHANNEL_RETRY_TTL = 10  # UHF reopens the original channel URL after a disconnect.
 
 # Only copy media negotiation headers. nginx supplies Range separately. Cookies,
 # credentials, forwarding headers and the local Referer belong to Dispatcharr.
@@ -55,93 +55,96 @@ def _player_headers(request_headers):
     return result
 
 
-def _retry_key(channel, stream, profile, user, ip, agent):
-    account = stream.m3u_account
-    if account.account_type != M3UAccount.Types.STALKER:
-        return None
-    # A changed source, credential or player must get its own Stalker link.
-    identity = [
-        user.pk if user else None,
-        ip,
-        agent,
-        str(channel.uuid),
-        stream.id,
-        profile.id,
-        account.pk,
-        account.server_url,
-        (account.custom_properties or {}).get("mac"),
-        (stream.custom_properties or {}).get("cmd"),
-        profile.search_pattern,
-        profile.replace_pattern,
-    ]
-    digest = salted_hmac(
-        "vpn-retry", json.dumps(identity), algorithm="sha256"
-    ).hexdigest()
-    return f"vpn:retry:{digest}"
+def _probe(url, agent):
+    """Mirror Redirect's HEAD/GET check using the media helper's public-only dialer."""
+    proc = posix_spawn_proc(["vpn-redirect", "probe"], new_session=False)
+    try:
+        grant = {
+            "url": url,
+            "headers": {"User-Agent": agent or "", "Accept": ACCEPT_MPEGTS},
+        }
+        return int(_exchange(proc, grant, timeout=12))
+    finally:
+        _close(proc)
 
 
-def _claim_retry(redis, retry_key):
-    """Only one channel request can reclaim a recently finished session."""
-    if not retry_key:
-        return None
-    token = relay._text(redis_getdel(redis, retry_key))
-    if not token:
-        return None
-    raw = redis.get(f"vpn:session:{token}")
-    if not raw:
-        return None
-    session = json.loads(raw)
-    if session.get("retry_key") != retry_key or not session.get("ended"):
-        return None
-    return token, session
-
-
-def _redirect(token):
-    response = HttpResponseRedirect(f"/proxy/ts/vpn/{token}.ts")
-    response["Cache-Control"] = "private, no-store"
-    return response
+def _select_source(candidates, client_id, agent, redis):
+    """Resolve a fresh link. A probe holds a slot only for its own lifetime."""
+    validate = TSConfig.get_validate_redirect_urls()
+    failure = 503
+    if not validate:
+        # With validation disabled, do not probe or try alternate providers.
+        candidates = [(stream, profiles[:1]) for stream, profiles in candidates[:1]]
+    for stream, profiles in candidates:
+        for profile in profiles:
+            if validate and not reserve_profile_slot(profile, redis)[0]:
+                continue
+            started = time.monotonic()
+            try:
+                url, headers = relay._resolve_url(stream, profile, agent)
+                if relay._is_hls(url, ""):
+                    failure = 415
+                    continue
+                if validate:
+                    resolved = time.monotonic()
+                    status = _probe(url, headers.get("User-Agent") or agent)
+                    logger.info(
+                        "VPNRedirect [%s] stream=%s profile=%s "
+                        "probe_status=%s resolve=%.3fs probe=%.3fs",
+                        client_id,
+                        stream.id,
+                        profile.id,
+                        status,
+                        resolved - started,
+                        time.monotonic() - resolved,
+                    )
+                    if status not in (200, 206):
+                        failure = 502
+                        continue
+                # Never keep Stalker authentication data in a media session.
+                if stream.m3u_account.account_type == M3UAccount.Types.STALKER:
+                    headers = {}
+                return (stream.id, profile, url, headers), None
+            except Exception as exc:  # noqa: BLE001 - redact provider URLs
+                logger.warning(
+                    "VPNRedirect [%s] stream=%s profile=%s resolve_error=%s",
+                    client_id,
+                    stream.id,
+                    profile.id,
+                    type(exc).__name__,
+                )
+            finally:
+                if validate:
+                    release_profile_slot(profile.id, redis)
+    return None, failure
 
 
 def mint(channel, client_id, user, ip, agent, redis):
-    """Resolve once. A player that never follows the 302 consumes no media slot."""
+    """A new channel request always gets a fresh private redirect."""
     started = time.monotonic()
+    if not ip:
+        return HttpResponse(status=503)
+    if user and not check_user_stream_limits(
+        user, client_id, media_id=str(channel.uuid)
+    ):
+        return HttpResponse(status=429)
     allowed = get_allowed_m3u_profiles(user) if user else None
     candidates = relay.ordered_candidates(channel, redis, allowed)
-    if not candidates or not ip:
-        return HttpResponse(status=503)
-    stream, profiles = candidates[0]
-    profile = profiles[0]
     try:
-        retry_key = _retry_key(channel, stream, profile, user, ip, agent)
-        retry = _claim_retry(redis, retry_key)
-        if retry:
-            token, previous = retry
-            logger.info(
-                "VPNRedirect [%s] channel_retry session=%s stream=%s link_reused=true lookup=%.3fs",
-                client_id,
-                previous["client"],
-                stream.id,
-                time.monotonic() - started,
-            )
-            return _redirect(token)
-        url, headers = relay._resolve_url(stream, profile, agent)
-        if relay._is_hls(url, ""):
-            return HttpResponse(status=415)
+        source, failure = _select_source(candidates, client_id, agent, redis)
+        if not source:
+            return HttpResponse(status=failure)
+        stream_id, profile, url, headers = source
         session = {
             "channel": str(channel.uuid),
-            "stream": stream.id,
+            "stream": stream_id,
             "profile": profile.id,
             "user": user.pk if user else None,
             "ip": ip,
             "client": client_id,
             "url": url,
-            # Stalker authentication is only needed to obtain the link.
-            # Do not persist portal credentials in the media session.
-            "headers": {}
-            if stream.m3u_account.account_type == M3UAccount.Types.STALKER
-            else headers,
+            "headers": headers,
             "attempt": 0,
-            "retry_key": retry_key,
         }
         token = secrets.token_urlsafe(24)
         redis.set(f"vpn:session:{token}", json.dumps(session), ex=SESSION_TTL)
@@ -159,11 +162,13 @@ def mint(channel, client_id, user, ip, agent, redis):
         client_id,
         viewer,
         channel.uuid,
-        stream.id,
+        stream_id,
         profile.id,
         time.monotonic() - started,
     )
-    return _redirect(token)
+    response = HttpResponseRedirect(f"/proxy/ts/vpn/{token}.ts")
+    response["Cache-Control"] = "private, no-store"
+    return response
 
 
 def _close(proc):
@@ -178,6 +183,14 @@ def _close(proc):
         proc.stderr.close()
 
 
+def _exchange(proc, grant, timeout):
+    with gevent.Timeout(timeout, TimeoutError):
+        with FileObjectPosix(proc.stdin.fileno(), "wb", close=False) as writer:
+            writer.write(json.dumps(grant).encode() + b"\n")
+        with FileObjectPosix(proc.stdout.fileno(), "rb", close=False) as reader:
+            return reader.readline()
+
+
 def _launch(session, ticket, connection):
     proc = posix_spawn_proc(["vpn-redirect"], new_session=False)
     try:
@@ -187,12 +200,8 @@ def _launch(session, ticket, connection):
             "url": session["url"],
             "headers": session["headers"],
         }
-        with gevent.Timeout(5, TimeoutError):
-            with FileObjectPosix(proc.stdin.fileno(), "wb", close=False) as writer:
-                writer.write(json.dumps(grant).encode() + b"\n")
-            with FileObjectPosix(proc.stdout.fileno(), "rb", close=False) as reader:
-                if reader.readline() != b"ready\n":
-                    raise RuntimeError("Transport unavailable")
+        if _exchange(proc, grant, timeout=5) != b"ready\n":
+            raise RuntimeError("Transport unavailable")
         return proc
     except BaseException:
         _close(proc)
@@ -237,6 +246,7 @@ def _watch(proc, redis, key, lease, client_id):
 
 
 def _serve(session, key, client_ip, request_headers, redis, lease):
+    requested = time.time()
     agent = request_headers.get("User-Agent")
     client_id = session["client"]
     user = None
@@ -253,10 +263,11 @@ def _serve(session, key, client_ip, request_headers, redis, lease):
     if not is_vpn_redirect_profile(stream_profile):
         return HttpResponse(status=410)
     allowed = get_allowed_m3u_profiles(user) if user else None
+    candidates = relay.ordered_candidates(channel, redis, allowed)
     profile = next(
         (
             p
-            for stream, profiles in relay.ordered_candidates(channel, redis, allowed)
+            for stream, profiles in candidates
             if stream.id == session["stream"]
             for p in profiles
             if p.id == session["profile"]
@@ -269,6 +280,18 @@ def _serve(session, key, client_ip, request_headers, redis, lease):
         user, client_id, media_id=session["channel"]
     ):
         return HttpResponse(status=429)
+    # Some players retry the private media URL directly instead of the channel.
+    if (
+        session.get("ended")
+        and profile.m3u_account.account_type == M3UAccount.Types.STALKER
+    ):
+        source, failure = _select_source(candidates, client_id, agent, redis)
+        if not source:
+            return HttpResponse(status=failure)
+        # A slow portal may have outlived the lock. Never overwrite a newer owner.
+        lease.reacquire()
+        stream_id, profile, url, headers = source
+        session.update(stream=stream_id, profile=profile.id, url=url, headers=headers)
     if not reserve_profile_slot(profile, redis)[0]:
         return HttpResponse(status=503)
 
@@ -287,7 +310,7 @@ def _serve(session, key, client_ip, request_headers, redis, lease):
             "VPNRedirect [%s] stream=%s player_retry_delay=%s",
             connection,
             session["stream"],
-            f"{time.time() - previous:.3f}s" if previous else "initial",
+            f"{requested - previous:.3f}s" if previous else "initial",
         )
         upstream = SimpleNamespace(stream_id=session["stream"], profile_id=profile.id)
         relay._register(
@@ -315,16 +338,15 @@ def _serve(session, key, client_ip, request_headers, redis, lease):
     def finish_session(delivered):
         if not lease.owned():
             return
-        retry_key = session.get("retry_key")
-        if retry_key and not delivered:
+        if (
+            profile.m3u_account.account_type == M3UAccount.Types.STALKER
+            and not delivered
+        ):
             # A rejected Stalker link must not be offered on the next request.
             redis.delete(key)
             return
         session["ended"] = time.time()
         redis.set(key, json.dumps(session), ex=SESSION_TTL)
-        if retry_key:
-            token = key.removeprefix("vpn:session:")
-            redis.set(retry_key, token, ex=CHANNEL_RETRY_TTL)
 
     def supervise():
         delivered = False

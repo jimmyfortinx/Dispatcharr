@@ -120,3 +120,57 @@ func TestBurstMeter(t *testing.T) {
 		t.Fatal(m)
 	}
 }
+
+func TestProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		head, get int
+		body      string
+		want      int
+	}{
+		{"head", 200, 0, "", 200},
+		{"get", 405, 206, "G", 206},
+		{"rejected", 403, 462, "private", 462},
+		{"empty", 405, 200, "", 0},
+		{"playlist", 405, 200, "#EXTM3U", 415},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var count atomic.Int32
+			src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				count.Add(1)
+				if r.Header.Get("Cookie") != "" || r.UserAgent() != "Player" || r.Header.Get("Accept") != "video/mp2t" {
+					t.Error("unexpected probe headers")
+				}
+				w.Header().Set("Content-Type", "video/mp2t")
+				if r.Method == "HEAD" {
+					w.WriteHeader(tc.head)
+					return
+				}
+				if tc.get == 0 {
+					t.Error("unexpected GET")
+					return
+				}
+				w.WriteHeader(tc.get)
+				io.WriteString(w, tc.body)
+			}))
+			defer src.Close()
+			g := grant{URL: src.URL, Headers: map[string]string{"User-Agent": "Player", "Cookie": "private", "Accept": "video/mp2t"}}
+			if got := probe(g, src.Client()); got != tc.want {
+				t.Fatalf("status %d, want %d", got, tc.want)
+			}
+			if (tc.get == 0 && count.Load() != 1) || (tc.get != 0 && count.Load() != 2) {
+				t.Fatal("unexpected request count", count.Load())
+			}
+		})
+	}
+}
+
+func TestProbeBlocksLocalDestination(t *testing.T) {
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("local service was contacted")
+	}))
+	defer src.Close()
+	if got := probe(grant{URL: src.URL}, provider()); got != 0 {
+		t.Fatal(got)
+	}
+}

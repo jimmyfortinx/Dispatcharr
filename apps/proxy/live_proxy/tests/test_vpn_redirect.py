@@ -2,7 +2,7 @@
 
 import json
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import gevent
 from django.test import RequestFactory, SimpleTestCase
@@ -14,15 +14,10 @@ from apps.proxy.live_proxy.tests.test_relay import FakeRedis
 from core.models import StreamProfile, is_vpn_redirect_profile
 
 
-class RetryRedis(FakeRedis):
-    def getdel(self, key):
-        return self.data.pop(key, None)
-
-
 class VPNRedirectTests(SimpleTestCase):
     def setUp(self):
         self.factory = RequestFactory()
-        self.redis = RetryRedis()
+        self.redis = FakeRedis()
         self.redis.lock = MagicMock()
         self.lease = self.redis.lock.return_value
         self.lease.acquire.return_value = True
@@ -56,6 +51,8 @@ class VPNRedirectTests(SimpleTestCase):
         self.resolve = self.mock(
             vpn.relay, "_resolve_url", ("http://media/private", {"Cookie": "mac"})
         )
+        self.validation = self.mock(vpn.TSConfig, "get_validate_redirect_urls", False)
+        self.probe = self.mock(vpn, "_probe", 200)
         self.reserve = self.mock(vpn, "reserve_profile_slot", (True, 1, None))
         self.release = self.mock(vpn, "release_profile_slot")
         self.launch = self.mock(vpn, "_launch")
@@ -76,7 +73,7 @@ class VPNRedirectTests(SimpleTestCase):
         self.assertEqual(response.status_code, 302)
         self.assertRegex(response.url, r"^/proxy/ts/vpn/[a-zA-Z0-9_-]{32}\.ts$")
         self.assertNotIn("media/private", str(response.headers))
-        self.reserve.assert_not_called()
+        self.assertEqual(self.reserve.call_count, self.release.call_count)
         self.launch.assert_not_called()
         return response.url.split("/")[-1].split(".")[0]
 
@@ -91,66 +88,148 @@ class VPNRedirectTests(SimpleTestCase):
         self.assertEqual(response.status_code, 302)
         return response.url.split("/")[-1].split(".")[0]
 
-    def test_original_url_reclaims_ended_session_once(self):
-        token = self.mint()
-        self.play(token)
-        [key] = self.redis.scan_iter("vpn:retry:*")
-        self.assertNotIn("device-a", key)
-        self.assertEqual(self.redis.ttl[key], 10)
-        self.redis.data[key] = token.encode()
-        self.assertEqual(self.retry(), token)
-        self.resolve.assert_called_once()
-        self.assertNotEqual(self.retry(), token)
-        self.assertEqual(self.resolve.call_count, 2)
-        self.play(token)
-        self.assertEqual(self.retry(), token)
-        self.assertEqual(self.release.call_count, 2)
+    def add_alternate(self):
+        self.candidates.return_value.append(
+            (
+                SimpleNamespace(id=124, m3u_account=self.account),
+                [SimpleNamespace(id=71, m3u_account=self.account)],
+            )
+        )
 
-    def test_stale_session_and_expired_claim_resolve_again(self):
+    def test_channel_retry_resolves_fresh_link_even_with_validation_disabled(self):
         token = self.mint()
         self.play(token)
-        self.redis.delete("vpn:session:" + token)
+        self.resolve.return_value = ("http://media/fresh", {})
         new = self.retry()
         self.assertNotEqual(new, token)
         self.play(new)
-        self.redis.delete(*self.redis.scan_iter("vpn:retry:*"))
-        self.assertNotEqual(self.retry(), new)
+        self.assertEqual(self.launch.call_args.args[0]["url"], "http://media/fresh")
+        self.assertEqual(self.resolve.call_count, 2)
+        self.probe.assert_not_called()
+        self.assertFalse(list(self.redis.scan_iter("vpn:retry:*")))
 
-    def test_failed_reuse_forces_new_link_on_next_channel_request(self):
+    def test_failed_media_open_invalidates_stalker_ticket(self):
         token = self.mint()
-        self.play(token)
-        self.assertEqual(self.retry(), token)
         self.watch.return_value = False
         self.play(token)
         self.assertEqual(self.play(token).status_code, 410)
         self.assertNotEqual(self.retry(), token)
-        self.assertEqual(self.resolve.call_count, 2)
 
-    def test_reuse_scoped_to_player_account_and_source(self):
+    def test_462_switches_to_validated_alternate_and_keeps_url_private(self):
+        self.validation.return_value = True
+        self.add_alternate()
+        self.resolve.side_effect = [
+            ("http://primary/private", {"Cookie": "portal"}),
+            ("http://fallback/private", {"Cookie": "portal"}),
+        ]
+        self.probe.side_effect = [462, 206]
+        with self.assertLogs(vpn.logger, "INFO") as logs:
+            token = self.mint(force=True)
+        self.assertNotIn("/private", str(logs.output))
+        self.assertIn("probe_status=462", str(logs.output))
+        self.assertEqual(
+            self.release.call_args_list, [call(63, self.redis), call(71, self.redis)]
+        )
+        self.assertEqual(
+            self.probe.call_args_list,
+            [
+                call("http://primary/private", "Player"),
+                call("http://fallback/private", "Player"),
+            ],
+        )
+        session = json.loads(self.redis.get("vpn:session:" + token))
+        self.assertEqual((session["stream"], session["profile"]), (124, 71))
+        self.assertEqual(session["headers"], {})
+        self.play(token)
+        self.assertEqual(
+            self.launch.call_args.args[0]["url"], "http://fallback/private"
+        )
+        self.assertEqual(self.probe.call_count, 2)
+        self.assertEqual(self.release.call_count, 3)
+
+    def test_same_ticket_retry_resolves_and_validates_again(self):
+        self.validation.return_value = True
+        self.add_alternate()
         token = self.mint()
         self.play(token)
-        self.assertNotEqual(self.retry(ip="10.0.0.1"), token)
-        self.assertNotEqual(self.retry(agent="Other"), token)
-        self.assertNotEqual(self.retry(user=SimpleNamespace(pk=7)), token)
-        self.account.custom_properties["mac"] = "device-b"
-        self.assertNotEqual(self.retry(), token)
-        self.account.custom_properties["mac"] = "device-a"
-        self.stream.id = 124
-        self.assertNotEqual(self.retry(), token)
-        self.stream.id = 123
-        self.profile.id = 64
-        self.assertNotEqual(self.retry(), token)
-        self.profile.id = 63
-        self.assertEqual(self.retry(), token)
+        self.probe.side_effect = [462, 200]
+        self.resolve.return_value = ("http://media/new", {})
+        self.play(token)
+        media = self.launch.call_args.args[0]
+        self.assertEqual(
+            (media["url"], media["stream"], media["profile"]),
+            ("http://media/new", 124, 71),
+        )
+        self.assertEqual(self.probe.call_count, 3)
+        self.assertEqual(self.release.call_count, 5)
 
-    def test_no_reuse_before_player_leaves_or_for_other_providers(self):
+    def test_failed_ticket_refresh_never_opens_the_stale_link(self):
+        self.validation.return_value = True
         token = self.mint()
-        self.assertNotEqual(self.retry(), token)
-        self.account.account_type = "XC"
-        other = self.retry()
-        self.play(other)
-        self.assertNotEqual(self.retry(), other)
-        self.assertFalse(list(self.redis.scan_iter("vpn:retry:*")))
+        self.play(token)
+        self.probe.return_value = 462
+        self.assertEqual(self.play(token).status_code, 502)
+        self.launch.assert_called_once()
+        self.assertEqual(self.release.call_count, 3)
+        self.assertEqual(self.lease.release.call_count, 2)
+
+    def test_all_failed_probes_do_not_issue_a_redirect(self):
+        self.validation.return_value = True
+        self.add_alternate()
+        self.probe.side_effect = [462, 0]
+        response = vpn.mint(
+            self.channel, "test", None, "127.0.0.1", "Player", self.redis
+        )
+        self.assertEqual(response.status_code, 502)
+        self.assertFalse(response.has_header("Location"))
+        self.assertFalse(self.redis.data)
+        self.assertEqual(self.release.call_count, 2)
+
+    def test_full_profile_does_not_open_a_probe_or_release_an_unowned_slot(self):
+        self.validation.return_value = True
+        self.add_alternate()
+        self.reserve.side_effect = [(False, 1, "profile_full"), (True, 1, None)]
+        token = self.retry()
+        self.assertEqual(
+            json.loads(self.redis.get("vpn:session:" + token))["profile"], 71
+        )
+        self.probe.assert_called_once()
+        self.release.assert_called_once_with(71, self.redis)
+
+    def test_probe_failure_releases_and_redacts(self):
+        self.validation.return_value = True
+        self.add_alternate()
+        self.probe.side_effect = [TimeoutError("http://media/private"), 200]
+        with self.assertLogs(vpn.logger, "WARNING") as logs:
+            self.mint()
+        self.assertNotIn("private", str(logs.output))
+        self.assertEqual(self.release.call_count, 2)
+
+    def test_user_limit_precedes_provider_request(self):
+        self.validation.return_value = True
+        self.mock(vpn, "check_user_stream_limits", False)
+        response = vpn.mint(
+            self.channel,
+            "test",
+            SimpleNamespace(pk=1),
+            "127.0.0.1",
+            "Player",
+            self.redis,
+        )
+        self.assertEqual(response.status_code, 429)
+        self.resolve.assert_not_called()
+        self.reserve.assert_not_called()
+
+    def test_disabled_validation_preserves_first_source_failure(self):
+        self.add_alternate()
+        self.resolve.side_effect = ValueError("private")
+        response = vpn.mint(
+            self.channel, "test", None, "127.0.0.1", "Player", self.redis
+        )
+        self.assertEqual(response.status_code, 503)
+        self.resolve.assert_called_once()
+        self.probe.assert_not_called()
+        self.reserve.assert_not_called()
 
     def test_stalker_uses_only_the_current_player_media_headers(self):
         self.resolve.return_value = (
@@ -193,7 +272,7 @@ class VPNRedirectTests(SimpleTestCase):
                     "Icy-MetaData": "1",
                 },
             )
-        self.resolve.assert_called_once()
+        self.assertEqual(self.resolve.call_count, 2)
 
     def test_no_player_agent_does_not_fall_back_to_stalker(self):
         token = self.mint()
@@ -224,7 +303,7 @@ class VPNRedirectTests(SimpleTestCase):
             self.assertEqual(self.release.call_count, attempt)
             self.assertEqual(self.lease.release.call_count, attempt)
             self.assertFalse(list(self.redis.scan_iter("relay:client:*")))
-        self.resolve.assert_called_once_with(self.stream, self.profile, "Player")
+        self.assertEqual(self.resolve.call_count, 2)
         self.assertEqual(
             json.loads(self.redis.get(f"vpn:session:{token}"))["attempt"], 2
         )

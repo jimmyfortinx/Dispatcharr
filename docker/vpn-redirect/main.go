@@ -74,6 +74,53 @@ func provider() *http.Client {
 	}
 }
 
+func supportedMedia(resp *http.Response) bool {
+	kind := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]))
+	return (kind == "" || kind == "video/mp2t" || kind == "application/octet-stream" || kind == "video/mpeg") &&
+		!strings.HasSuffix(strings.ToLower(resp.Request.URL.Path), ".m3u8")
+}
+
+// Probe only on a player request. Follow redirects with the same dialer and
+// destination restrictions as playback. Never return a URL or provider body.
+func probe(g grant, client *http.Client) int {
+	client.Timeout = 5 * time.Second
+	for _, method := range []string{http.MethodHead, http.MethodGet} {
+		req, err := http.NewRequest(method, g.URL, nil)
+		if err != nil {
+			return 0
+		}
+		req.Header.Set("User-Agent", g.Headers["User-Agent"])
+		req.Header.Set("Accept", g.Headers["Accept"])
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		if method == http.MethodHead {
+			resp.Body.Close()
+			if (resp.StatusCode == 200 || resp.StatusCode == 206) && supportedMedia(resp) {
+				return resp.StatusCode
+			}
+			continue
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 && resp.StatusCode != 206 {
+			return resp.StatusCode
+		}
+		if !supportedMedia(resp) {
+			return http.StatusUnsupportedMediaType
+		}
+		var first [1]byte
+		if _, err := io.ReadFull(resp.Body, first[:]); err != nil {
+			return 0
+		}
+		if first[0] == '#' {
+			return http.StatusUnsupportedMediaType
+		}
+		return resp.StatusCode
+	}
+	return 0
+}
+
 const gap = time.Second
 
 type meter struct {
@@ -145,8 +192,7 @@ func stream(w http.ResponseWriter, r *http.Request, g grant, client *http.Client
 		}
 		return
 	}
-	kind := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]))
-	if (kind != "" && kind != "video/mp2t" && kind != "application/octet-stream" && kind != "video/mpeg") || strings.HasSuffix(strings.ToLower(resp.Request.URL.Path), ".m3u8") {
+	if !supportedMedia(resp) {
 		reason = "unsupported_media"
 		w.WriteHeader(502)
 		return
@@ -218,7 +264,14 @@ func stream(w http.ResponseWriter, r *http.Request, g grant, client *http.Client
 
 func main() {
 	var g grant
-	if json.NewDecoder(os.Stdin).Decode(&g) != nil || len(g.Ticket) != 32 {
+	if json.NewDecoder(os.Stdin).Decode(&g) != nil {
+		os.Exit(1)
+	}
+	if len(os.Args) == 2 && os.Args[1] == "probe" {
+		fmt.Println(probe(g, provider()))
+		return
+	}
+	if len(g.Ticket) != 32 {
 		os.Exit(1)
 	}
 	log.SetPrefix("VPNRedirect [" + g.Client + "] ")
