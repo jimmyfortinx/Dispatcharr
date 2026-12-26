@@ -19,6 +19,16 @@ from apps.m3u.tasks import refresh_m3u_groups
 User = get_user_model()
 
 
+class _AccountInfoDateTime(datetime):
+    """Evaluate account status before the fixed portal expiration dates."""
+
+    @classmethod
+    def now(cls, tz=None):
+        reference = cls(2026, 1, 1, tzinfo=dt_timezone.utc)
+        return reference.astimezone(tz) if tz else reference.replace(tzinfo=None)
+
+
+@patch("apps.m3u.stalker.datetime", _AccountInfoDateTime)
 class StalkerPhase16AccountInfoClientTests(TestCase):
     def test_client_discovers_and_normalizes_account_info(self):
         client = StalkerClient(
