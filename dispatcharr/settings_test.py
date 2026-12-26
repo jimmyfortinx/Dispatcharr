@@ -71,3 +71,11 @@ else:
 
 # Tests must never reconfigure or signal a live collector on the host.
 LOG_FILE_DIR = None
+
+# Keep WebSocket sends in memory. The Redis layer resolves its host in asyncio's
+# default executor, and closing that executor starts a threading.Thread. When a
+# background send overlaps a test that patches threading.Thread, the close waits
+# for its 300 second timeout and the test process cannot exit before that.
+CHANNEL_LAYERS = {
+    "default": {"BACKEND": "channels.layers.InMemoryChannelLayer"},
+}
