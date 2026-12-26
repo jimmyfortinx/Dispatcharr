@@ -4,6 +4,7 @@ the ownership lock is held, and failed inits must tear down Redis/local state
 immediately instead of leaving a dead session behind.
 """
 
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -27,6 +28,7 @@ def make_proxy_server(redis_client):
     server._channel_names = {}
     server._stopping_channels = set()
     server._stopping_since = {}
+    server._stop_claim_lock = threading.Lock()
     server._local_stop_locks = {}
     server._channel_init_locks = {}
     server._channels_setting_up = set()

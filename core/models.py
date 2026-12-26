@@ -871,32 +871,44 @@ class CoreSettings(models.Model):
         return clean
 
     # Proxy Settings
+    PROXY_SETTING_DEFAULTS = {
+        "buffering_timeout": 15,
+        "buffering_speed": 1.0,
+        "advanced_stream_analysis": True,
+        "redis_chunk_ttl": 60,
+        "channel_shutdown_delay": 0,
+        "channel_init_grace_period": 60,
+        "channel_client_wait_period": 5,
+        "new_client_behind_seconds": 6,
+        "init_min_buffer_seconds": 2,
+        "init_buffer_max_wait_seconds": 3,
+        "stream_startup_timeout": 8,
+        "connection_timeout": 10,
+        "validate_redirect_urls": True,
+        "max_retries": 3,
+        "stream_retry_timeout": 3,
+        "connection_ready_chunks": 16,
+        "min_stable_time_before_reconnect": 10,
+    }
+
+    @classmethod
+    def with_proxy_setting_defaults(cls, value):
+        """Return proxy settings with defaults filled in for missing keys.
+
+        Stored values win, including an explicit false. The input is not
+        modified, and this does not write the filled values back to the database.
+        """
+        merged = dict(cls.PROXY_SETTING_DEFAULTS)
+        if isinstance(value, dict):
+            merged.update(value)
+        return merged
+
     @classmethod
     def get_proxy_settings(cls):
-        """Get proxy settings."""
-        defaults = {
-            "buffering_timeout": 15,
-            "buffering_speed": 1.0,
-            "advanced_stream_analysis": True,
-            "redis_chunk_ttl": 60,
-            "channel_shutdown_delay": 0,
-            "channel_init_grace_period": 60,
-            "channel_client_wait_period": 5,
-            "connection_ready_chunks": 16,
-            "min_stable_time_before_reconnect": 10,
-            "new_client_behind_seconds": 6,
-            "init_min_buffer_seconds": 2,
-            "init_buffer_max_wait_seconds": 3,
-            "stream_startup_timeout": 8,
-            "connection_timeout": 10,
-            "validate_redirect_urls": True,
-            "max_retries": 3,
-            "stream_retry_timeout": 3,
-        }
-        settings = cls._get_group(PROXY_SETTINGS_KEY, defaults)
-        if not isinstance(settings, dict):
-            return defaults
-        return {**defaults, **settings}
+        """Get proxy settings, filling defaults for keys the stored row omits."""
+        return cls.with_proxy_setting_defaults(
+            cls._get_group(PROXY_SETTINGS_KEY, cls.PROXY_SETTING_DEFAULTS)
+        )
 
     @classmethod
     def get_network_access_settings(cls):
