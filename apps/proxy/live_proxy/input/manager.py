@@ -534,13 +534,17 @@ class StreamManager:
         recovery = self._stalker_recovery
         if not recovery or recovery.deadline is None:
             return
-        estimate = minimum_reserve(getattr(self.buffer, "redis_client", None), self.channel_id)
+        diagnostics = {} if report and self.retry_count <= recovery.MAX_RETRIES + 1 else None
+        estimate = minimum_reserve(
+            getattr(self.buffer, "redis_client", None), self.channel_id, diagnostics=diagnostics,
+        )
         recovery.set_reserve(estimate, self.retry_count)
-        if report and self.retry_count <= recovery.MAX_RETRIES + 1:
+        if diagnostics is not None:
             logger.info(
-                "Stalker HLS reserve for channel %s: estimate=%s, attempt=%d, remaining=%.2fs",
+                "Stalker HLS reserve for channel %s: estimate=%s, attempt=%d, remaining=%.2fs, %s",
                 self.channel_id, "unknown" if estimate is None else f"{estimate:.2f}s",
                 self.retry_count, recovery.remaining(),
+                ", ".join(f"{key}={value}" for key, value in diagnostics.items()),
             )
 
     def _recovery_exhausted(self, delay=0):

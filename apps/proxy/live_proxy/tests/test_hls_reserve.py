@@ -10,6 +10,7 @@ from django.test import SimpleTestCase
 from apps.proxy.live_proxy.output.hls import reserve, session
 from apps.proxy.live_proxy.redis_keys import RedisKeys
 from apps.proxy.live_proxy.tests.test_hls_cold_start_lua import _connect
+from apps.proxy.live_proxy.tests.test_stalker_recovery import burst, manager
 
 
 class ViewerReserveTests(SimpleTestCase):
@@ -56,6 +57,97 @@ class ViewerReserveTests(SimpleTestCase):
             reserve.record_segment(self.redis, self.channel, name, "hls", name, seq)
         return reserve.minimum_reserve(self.redis, self.channel)
 
+    def diagnostics(self, reason, redis=None):
+        details = {}
+        result = reserve.minimum_reserve(redis or self.redis, self.channel, diagnostics=details)
+        self.assertEqual(result, reserve.minimum_reserve(self.redis, self.channel))
+        self.assertEqual(details["reason"], reason)
+        return details
+
+    def test_lag_and_activity_are_measured_at_different_times(self):
+        self.serve(1, 2, 3, 4, 5)
+        self.clock.time.return_value += 2
+        self.serve(6, 6)
+        self.publish(15)
+        self.clock.time.return_value += 3
+        key = RedisKeys.client_metadata(self.channel, "one")
+        self.redis.hset(key, "last_active", self.clock.time())
+        details = self.diagnostics("behind_live")
+        self.assertEqual(details["requested"], 6)
+        self.assertEqual(details["published_at_request"], 10)
+        self.assertEqual(details["behind_at_request"], 4)
+        self.assertEqual(details["raw_s"], 16)
+        self.assertEqual(details["run"], 6)
+        self.assertEqual(details["duplicates"], 1)
+        self.assertEqual(details["active_age_s"], 0)
+        self.assertEqual(details["segment_age_s"], 3)
+        self.assertEqual(details["interval_s"], 2)
+        self.assertEqual(details["duration_s"], 3.5)
+        self.serve(7, 8, 9, 10, 11, 12, 13)
+        self.diagnostics("ok")
+        self.clock.time.return_value += 13
+        self.diagnostics("stale_activity")
+
+    def test_restart_reason_distinguishes_expiry_gap_and_replay(self):
+        self.serve(5, 6, 7)
+        self.clock.time.return_value += 11
+        self.serve(8)
+        self.assertEqual(self.diagnostics("short_run")["restart"], "expired")
+        self.serve(10)
+        self.assertEqual(self.diagnostics("short_run")["restart"], "gap")
+        self.serve(9)
+        details = self.diagnostics("short_run")
+        self.assertEqual((details["requested"], details["high"]), (9, 10))
+        self.assertEqual(details["restart"], "backward")
+        reserve.record_segment(
+            self.redis, self.channel, "one", "hls", "one", 10, available=False
+        )
+        self.assertEqual(self.diagnostics("short_run")["restart"], "missing")
+        self.serve(11)
+        self.assertEqual(self.diagnostics("short_run")["restart"], "invalid_playlist")
+
+    def test_depleted_reserve_is_zero_until_a_new_segment_restarts_the_run(self):
+        self.serve(6, 7, 8)
+        self.clock.time.return_value += 11
+        self.assertEqual(self.serve(8), 0)
+        self.assertEqual(self.diagnostics("ok")["raw_s"], -0.5)
+        self.serve(9)
+        self.assertEqual(self.diagnostics("short_run")["restart"], "expired")
+
+    def test_diagnostics_choose_the_limiting_viewer_and_ignore_bad_extra_fields(self):
+        self.serve(4, 5, 6, 7, 8, 9, 10)
+        key = self.viewer("private-viewer")
+        self.serve(8, 9, 10, name="private-viewer")
+        self.redis.hset(key, mapping={"hls_new_at": "bad", "hls_restart": "private-token"})
+        details = self.diagnostics("ok")
+        self.assertEqual(details["viewers"], 2)
+        self.assertEqual(details["raw_s"], 10.5)
+        self.assertEqual(details["segment_age_s"], "-")
+        self.assertNotIn("private", str(details))
+        self.viewer("three", "mpegts")
+        self.assertEqual(self.diagnostics("non_hls")["viewers"], 3)
+
+    def test_diagnostics_only_appear_on_reported_recovery_decisions(self):
+        sm = manager()
+        sm.channel_id = self.channel
+        sm.buffer.redis_client = self.redis
+        sm._on_packets_received(burst(0))
+        self.serve(1, 2, 3, 4, 5)
+        with self.assertLogs("live_proxy.manager", level="INFO") as logs:
+            sm._record_connection_failure()
+            sm._update_hls_reserve()
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("estimate=unknown", logs.output[0])
+        self.assertIn("reason=behind_live", logs.output[0])
+        self.assertIn("behind_at_request=5", logs.output[0])
+        self.assertEqual(sm._stalker_recovery.retry_limit, 3)
+        self.serve(6, 7, 8)
+        with self.assertLogs("live_proxy.manager", level="INFO") as logs:
+            sm._update_hls_reserve(report=True)
+        self.assertIn("estimate=28.00s", logs.output[0])
+        self.assertIn("reason=ok", logs.output[0])
+        self.assertEqual(sm._stalker_recovery.retry_limit, 4)
+
     def test_duplicate_and_rewind_never_credit_history(self):
         self.assertEqual(self.serve(5, 6, 7, 8, 9, 10), 21)
         self.clock.time.return_value += 2
@@ -86,6 +178,7 @@ class ViewerReserveTests(SimpleTestCase):
         binary = type(self.redis)(**{k: config[k] for k in ("host", "port", "db")})
         self.addCleanup(binary.close)
         self.assertEqual(reserve.minimum_reserve(binary, self.channel), 10.5)
+        self.assertEqual(self.diagnostics("ok", binary)["restart"], "initial")
 
     def test_slowest_viewer_controls_extension_and_mixed_formats_disable_it(self):
         self.assertEqual(self.serve(4, 5, 6, 7, 8, 9, 10), 24.5)
@@ -102,12 +195,13 @@ class ViewerReserveTests(SimpleTestCase):
         self.assertIsNone(self.serve())
 
     def test_remint_and_late_response_do_not_restore_old_estimate(self):
-        self.assertEqual(self.serve(6, 7, 8), 10.5)
+        self.assertEqual(self.serve(6, 7, 8, 8), 10.5)
         with patch.object(session.ConfigHelper, "get", return_value=60):
             token = session.mint_hls_session(self.redis, self.channel, "one")
         self.addCleanup(self.redis.delete, RedisKeys.hls_session(token))
         self.assertIsNone(self.serve(9, 10))
         key = RedisKeys.client_metadata(self.channel, "one")
+        self.assertFalse(any(self.redis.hmget(key, *reserve._DIAGNOSTIC_FIELDS)))
         self.redis.delete(key)
         self.assertIsNone(self.serve(9, 10))
         self.assertFalse(self.redis.exists(key))

@@ -23,12 +23,17 @@ local key = KEYS[1]
 if redis.call('HGET', key, 'hls_token') ~= ARGV[1] then return end
 local seq, now = tonumber(ARGV[2]), tonumber(ARGV[3])
 local prev = tonumber(redis.call('HGET', key, 'hls_high'))
+redis.call('HSET', key, 'hls_requested', seq)
 if ARGV[5] == '0' or (prev and seq < prev) then
     local had_run = redis.call('HEXISTS', key, 'hls_run')
+    redis.call('HSET', key, 'hls_restart', ARGV[5] == '0' and 'missing' or 'backward')
     redis.call('HDEL', key, 'hls_until', 'hls_run', 'hls_edge')
     return had_run
 end
-if prev and seq == prev then return end
+if prev and seq == prev then
+    redis.call('HINCRBY', key, 'hls_duplicates', 1)
+    return
+end
 local raw = redis.call('GET', KEYS[2])
 local state = raw and cjson.decode(raw)
 local list = state and state.window
@@ -37,14 +42,25 @@ local item = edge and list[#list - (edge.seq - seq)]
 local until_at = tonumber(redis.call('HGET', key, 'hls_until')) or 0
 local count = tonumber(redis.call('HGET', key, 'hls_run')) or 0
 if not prev or seq ~= prev + 1 or until_at <= now then
+    if not prev then
+        redis.call('HSET', key, 'hls_restart', 'initial')
+    elseif seq ~= prev + 1 then
+        redis.call('HSET', key, 'hls_restart', 'gap')
+    elseif count > 0 then
+        redis.call('HSET', key, 'hls_restart', 'expired')
+    end
     count, until_at = 0, now
 end
 redis.call('HSET', key, 'hls_high', seq)
 if not item or item.seq ~= seq or not item.dur or item.dur <= 0 or not state.ts then
+    redis.call('HSET', key, 'hls_restart', 'invalid_playlist')
     redis.call('HDEL', key, 'hls_until', 'hls_run', 'hls_edge')
     return
 end
+local last = tonumber(redis.call('HGET', key, 'hls_new_at'))
 redis.call('HSET', key, 'hls_run', count + 1,
+    'hls_new_at', now, 'hls_interval', last and now - last or '',
+    'hls_duration', item.dur,
     'hls_until', math.min(until_at + item.dur, state.ts + tonumber(ARGV[4])),
     'hls_edge', edge.seq - seq)
 if prev and seq > prev + 1 then return 1 end
@@ -71,43 +87,112 @@ def record_segment(redis, channel_id, client_id, fmt, token, seq, *, available=T
         logger.debug("Could not record HLS segment for channel %s", channel_id)
 
 
-def minimum_reserve(redis, channel_id):
-    """Require recent, contiguous HLS evidence from every active viewer."""
+_RESERVE_FIELDS = ("output_format", "last_active", "hls_run", "hls_edge", "hls_until")
+_DIAGNOSTIC_FIELDS = (
+    "hls_requested", "hls_high", "hls_restart", "hls_duplicates",
+    "hls_new_at", "hls_interval", "hls_duration",
+)
+
+
+def _viewer_reserve(row, now):
+    fmt, active, count, behind, until = row[:len(_RESERVE_FIELDS)]
+    if not fmt:
+        return None, "missing_metadata"
+    if fmt not in ("hls", b"hls"):
+        return None, "non_hls"
+    if not count or int(count) < 3:
+        return None, "short_run"
+    if int(behind) > 2:
+        return None, "behind_live"
+    if not 0 <= now - float(active) <= 12:
+        return None, "stale_activity"
+    seconds = float(until) - now
+    if not math.isfinite(seconds) or seconds > HLS_STALE_PLAYLIST_SECONDS:
+        return None, "invalid_reserve"
+    return max(0, seconds), "ok"
+
+
+def _viewer_diagnostics(row, now):
+    # Only numeric fields and known restart reasons can reach the log. Missing
+    # diagnostic fields on existing sessions must not affect the estimate.
+    (
+        _, active, count, behind, until, requested, high, restart, duplicates,
+        new_at, interval, duration,
+    ) = row
+    if isinstance(restart, bytes):
+        restart = restart.decode("ascii", errors="replace")
+    if restart not in ("initial", "gap", "expired", "missing", "backward", "invalid_playlist"):
+        restart = "-"
+
+    def number(value, convert):
+        try:
+            return convert(value)
+        except (ValueError, TypeError, OverflowError):
+            return "-"
+
+    def age(value):
+        return round(now - float(value), 3)
+
+    # hls_edge is frozen when a new segment earns credit. Playlist polls
+    # and duplicate requests can arrive after the live edge has advanced.
+    high = number(high, int)
+    behind = number(behind, int)
+    return {
+        "requested": number(requested, int),
+        "high": high,
+        "published_at_request": high + behind if "-" not in (high, behind) else "-",
+        "behind_at_request": behind,
+        "run": number(count, int),
+        "restart": restart,
+        "duplicates": number(duplicates or 0, int),
+        "active_age_s": number(active, age),
+        "segment_age_s": number(new_at, age),
+        "interval_s": number(interval, lambda v: round(float(v), 3)),
+        "duration_s": number(duration, float),
+        "raw_s": number(until, lambda v: round(float(v) - now, 3)),
+    }
+
+
+def minimum_reserve(redis, channel_id, *, diagnostics=None):
+    """Report only the first blocking viewer or the one with the least reserve."""
+    fields = _RESERVE_FIELDS
+    if diagnostics is not None:
+        fields += _DIAGNOSTIC_FIELDS
+        diagnostics.update(viewers="-", reason="redis_unavailable")
     if redis is None:
         return None
     try:
         clients = redis.smembers(RedisKeys.clients(channel_id))
+        if diagnostics is not None:
+            diagnostics.update(viewers=len(clients), reason="no_viewers")
         if not clients:
             return None
         pipe = redis.pipeline(transaction=False)
         for cid in clients:
             if isinstance(cid, bytes):
                 cid = cid.decode()
-            pipe.hmget(
-                RedisKeys.client_metadata(channel_id, cid),
-                "output_format",
-                "last_active",
-                "hls_run",
-                "hls_edge",
-                "hls_until",
-            )
+            pipe.hmget(RedisKeys.client_metadata(channel_id, cid), *fields)
         rows = pipe.execute()
         now = time.time()
-        estimates = []
-        for fmt, active, count, behind, until in rows:
-            if (
-                fmt not in ("hls", b"hls")
-                or not count
-                or int(count) < 3
-                or int(behind) > 2
-                or not 0 <= now - float(active) <= 12
-            ):
-                return None
-            seconds = float(until) - now
-            if not math.isfinite(seconds) or seconds > HLS_STALE_PLAYLIST_SECONDS:
-                return None
-            estimates.append(max(0, seconds))
-        return min(estimates) if estimates and len(estimates) == len(clients) else None
+        if len(rows) != len(clients):
+            if diagnostics is not None:
+                diagnostics.update(reason="incomplete_read")
+            return None
+        minimum = None
+        for row in rows:
+            try:
+                seconds, viewer_reason = _viewer_reserve(row, now)
+            except (TypeError, ValueError):
+                seconds, viewer_reason = None, "invalid_metadata"
+            if seconds is None or minimum is None or seconds < minimum:
+                minimum, limiting_row, reason = seconds, row, viewer_reason
+            if seconds is None:
+                break
+        if diagnostics is not None:
+            diagnostics.update(reason=reason, **_viewer_diagnostics(limiting_row, now))
+        return minimum
     except (RedisError, OSError, TypeError, ValueError):
+        if diagnostics is not None:
+            diagnostics.update(reason="read_error")
         logger.debug("HLS reserve unavailable for channel %s", channel_id)
         return None
