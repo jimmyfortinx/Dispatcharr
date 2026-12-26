@@ -161,12 +161,26 @@ class StalkerRecoveryTests(SimpleTestCase):
         self._feed_as_buffer(state, b"PHP\n" + burst(0))
         self.assertGreaterEqual(state.seconds, 29.5)
 
-    def test_two_aligned_packets_are_enough_to_find_a_picture(self):
-        picture = group(0, range(1))[:2 * TS_PACKET_SIZE]
+    def test_connection_of_two_aligned_packets_opens_the_retry_budget(self):
+        picture = group(0, [1])
+        self.assertEqual(len(picture), 2 * TS_PACKET_SIZE)
         for packets_per_read in (1, 2):
             with self.subTest(packets_per_read=packets_per_read):
                 state = StalkerRecovery()
                 self._feed_as_buffer(state, picture, packets_per_read)
+                state.failed()
+                self.assertTrue(state.established)
+                self.assertIsNotNone(state.deadline)
+
+    def test_two_stray_sync_bytes_do_not_hide_the_first_picture(self):
+        # 0x47 in the preamble, and again 188 bytes later inside a payload.
+        first = bytearray(group(0, [1]))
+        first[184] = 0x47
+        data = b"Gabc" + bytes(first) + TABLES * 2
+        for packets_per_read in (1, 2, 43):
+            with self.subTest(packets_per_read=packets_per_read):
+                state = StalkerRecovery()
+                self._feed_as_buffer(state, data, packets_per_read)
                 self.assertTrue(state.established)
 
     def test_each_connection_finds_its_own_packet_boundary(self):

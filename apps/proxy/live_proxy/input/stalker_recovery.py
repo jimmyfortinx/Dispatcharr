@@ -49,6 +49,11 @@ class StalkerRecovery:
         return bool(self._recent)
 
     def failed(self):
+        if not self._synced and self._tail[::TS_PACKET_SIZE] == _TWO_SYNC_BYTES:
+            # The connection ended after two aligned packets. A third sync byte
+            # will not come, so there is no other boundary to wait for.
+            self._synced = True
+            self._read_packets(b"")
         if not self.established:
             return
         now = time.monotonic()
@@ -122,8 +127,6 @@ class StalkerRecovery:
         while pos + TS_PACKET_SIZE <= len(data):
             if not self._synced:
                 skip = find_ts_sync(data[pos:])
-                if skip < 0 and data[pos::TS_PACKET_SIZE] == _TWO_SYNC_BYTES:
-                    skip = 0  # Only two packets so far, both on the boundary.
                 if skip < 0:
                     # A boundary needs three sync bytes, so it can still start
                     # in the last two packet lengths.
