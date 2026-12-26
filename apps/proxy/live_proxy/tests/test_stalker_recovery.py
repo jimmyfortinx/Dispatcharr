@@ -10,6 +10,7 @@ from apps.proxy.live_proxy.input.stalker_recovery import StalkerRecovery
 from apps.proxy.live_proxy.tests.test_health_reconnect import _make_manager
 from apps.proxy.live_proxy.tests.test_hls_replay import TABLES, group
 from apps.proxy.live_proxy.ts_clock import PTS_WRAP_SECONDS
+from apps.proxy.ts_psi import TS_PACKET_SIZE
 
 
 def burst(start, count=30, offset=0):
@@ -125,6 +126,83 @@ class StalkerRecoveryTests(SimpleTestCase):
         self.assertEqual(state.remaining(), 17)
         clock.monotonic.return_value = 105
         self.assertEqual(state.remaining(), 16)
+
+    def _feed_as_buffer(self, state, data, packets_per_read=43):
+        """Feed whole 188-byte blocks counted from the first byte, as StreamBuffer does."""
+        size = packets_per_read * TS_PACKET_SIZE
+        usable = len(data) - len(data) % TS_PACKET_SIZE
+        for pos in range(0, usable, size):
+            state.feed(data[pos:min(pos + size, usable)])
+
+    def test_unaligned_start_counts_the_same_video(self):
+        video = burst(0)
+        aligned = StalkerRecovery()
+        self._feed_as_buffer(aligned, video)
+        self.assertGreater(aligned.seconds, 29)
+        # A cut-off last packet cannot be read, so end on one without video.
+        video += TABLES
+        cases = {
+            "text preamble": b"PHP\n" + video,
+            "stray sync byte first": b"\x47abc" + video,
+            "long preamble": b"<html>" * 500 + video,
+            "starts mid-packet": video[100:],
+        }
+        for name, data in cases.items():
+            for packets_per_read in (1, 2, 43):
+                with self.subTest(name, packets_per_read=packets_per_read):
+                    state = StalkerRecovery()
+                    self._feed_as_buffer(state, data, packets_per_read)
+                    self.assertTrue(state.established)
+                    self.assertAlmostEqual(state.seconds, aligned.seconds)
+
+    def test_unaligned_stream_that_ends_abruptly_misses_one_picture_at_most(self):
+        # The buffer never completes the block that holds the last packet.
+        state = StalkerRecovery()
+        self._feed_as_buffer(state, b"PHP\n" + burst(0))
+        self.assertGreaterEqual(state.seconds, 29.5)
+
+    def test_connection_of_two_aligned_packets_opens_the_retry_budget(self):
+        picture = group(0, [1])
+        self.assertEqual(len(picture), 2 * TS_PACKET_SIZE)
+        for packets_per_read in (1, 2):
+            with self.subTest(packets_per_read=packets_per_read):
+                state = StalkerRecovery()
+                self._feed_as_buffer(state, picture, packets_per_read)
+                state.failed()
+                self.assertTrue(state.established)
+                self.assertIsNotNone(state.deadline)
+
+    def test_two_stray_sync_bytes_do_not_hide_the_first_picture(self):
+        # 0x47 in the preamble, and again 188 bytes later inside a payload.
+        first = bytearray(group(0, [1]))
+        first[184] = 0x47
+        data = b"Gabc" + bytes(first) + TABLES * 2
+        for packets_per_read in (1, 2, 43):
+            with self.subTest(packets_per_read=packets_per_read):
+                state = StalkerRecovery()
+                self._feed_as_buffer(state, data, packets_per_read)
+                self.assertTrue(state.established)
+
+    def test_each_connection_finds_its_own_packet_boundary(self):
+        state = StalkerRecovery()
+        self._feed_as_buffer(state, b"PHP\n" + burst(0) + TABLES)
+        state.opened()
+        self._feed_as_buffer(state, b"longer preamble" + burst(30, offset=130) + TABLES)
+        self.assertAlmostEqual(state.seconds, 29.75)
+
+    def test_recovers_when_the_packet_boundary_moves(self):
+        state = StalkerRecovery()
+        self._feed_as_buffer(
+            state, burst(0) + b"junk" + burst(30, offset=130) + TABLES
+        )
+        self.assertGreater(state.seconds, 59)
+
+    def test_data_without_packets_is_not_retained(self):
+        state = StalkerRecovery()
+        for _ in range(50):
+            state.feed(b"x" * TS_PACKET_SIZE * 43)
+        self.assertFalse(state.established)
+        self.assertLessEqual(len(state._tail), 2 * TS_PACKET_SIZE)
 
     def test_retry_requests_short_watchdog(self):
         sm = manager()
