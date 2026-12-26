@@ -16,11 +16,10 @@ def load_script():
     return module
 
 
-def make_run(run_id, sha, minute):
+def make_run(run_id, sha):
     return {
         "databaseId": run_id,
         "headSha": sha,
-        "createdAt": f"2026-12-26T15:{minute:02d}:00Z",
         "url": f"https://example.com/{run_id}",
     }
 
@@ -44,9 +43,10 @@ class WatchDeployTests(TestCase):
 
     def setUp(self):
         self.script = load_script()
-        self.runs = [make_run(1, WANTED, 0)]
+        self.runs = [make_run(1, WANTED)]
         self.states = {1: PUBLISHED}
         self.ancestry = {}
+        self.image = (WANTED, "20261226150005")
         self.live = ["20261226150005"]
         self.log = ""
         self.lines = []
@@ -54,6 +54,7 @@ class WatchDeployTests(TestCase):
         for name, fake in (
             ("gh", self.fake_gh),
             ("live_build", self.fake_live_build),
+            ("dev_image", lambda repo: self.image),
             ("say", self.lines.append),
         ):
             patcher = patch.object(self.script, name, fake)
@@ -97,30 +98,42 @@ class WatchDeployTests(TestCase):
         self.assertEqual(self.live, ["20261226150005"])
 
     def test_newer_live_build_with_the_commit_is_live(self):
-        self.runs.append(make_run(2, NEWER, 10))
+        self.runs.append(make_run(2, NEWER))
         self.ancestry[NEWER] = "ahead"
+        self.image = (NEWER, "20261226151005")
         self.live = ["20261226151005"]
         self.assertEqual(self.watch()[0], self.script.LIVE)
 
     def test_newer_live_build_without_the_commit_is_not_live(self):
-        self.runs.append(make_run(2, UNRELATED, 10))
+        self.runs.append(make_run(2, UNRELATED))
         self.ancestry[UNRELATED] = "diverged"
+        self.image = (UNRELATED, "20261226151005")
         self.live = ["20261226151005"]
         code, message = self.watch()
         self.assertEqual(code, self.script.NOT_LIVE)
         self.assertIn("does not contain", message)
 
+    def test_live_build_that_is_not_the_dev_image_is_never_live(self):
+        """A build time after the pipeline started does not tell its commit."""
+        self.live = ["20261226151005"]
+        self.assertEqual(self.watch()[0], self.script.NOT_LIVE)
+
+    def test_registry_without_answer_is_not_live(self):
+        self.image = None
+        self.assertEqual(self.watch()[0], self.script.NOT_LIVE)
+
     def test_follows_a_replacement_that_contains_the_commit(self):
-        self.runs.append(make_run(2, NEWER, 10))
+        self.runs.append(make_run(2, NEWER))
         self.ancestry[NEWER] = "ahead"
         self.states = {1: make_state(conclusion="cancelled"), 2: PUBLISHED}
+        self.image = (NEWER, "20261226151005")
         self.live = ["20261226150005", "20261226151005"]
         code, message = self.watch()
         self.assertEqual(code, self.script.LIVE)
         self.assertIn(NEWER[:12], message)
 
     def test_does_not_follow_a_replacement_without_the_commit(self):
-        self.runs.append(make_run(2, UNRELATED, 10))
+        self.runs.append(make_run(2, UNRELATED))
         self.ancestry[UNRELATED] = "diverged"
         self.states = {1: make_state(conclusion="cancelled"), 2: PUBLISHED}
         self.live = ["20261226151005"]
@@ -158,10 +171,52 @@ class WatchDeployTests(TestCase):
             self.assertEqual(self.watch()[0], self.script.NOT_LIVE)
 
 
-class GhRequestTests(TestCase):
-    def test_stalled_request_returns_after_the_time_limit(self):
-        script = load_script()
-        expired = subprocess.TimeoutExpired("gh", script.REQUEST_TIMEOUT)
-        with patch.object(script.subprocess, "run", side_effect=expired) as run:
-            self.assertIsNone(script.gh("run", "list"))
-        self.assertEqual(run.call_args.kwargs["timeout"], script.REQUEST_TIMEOUT)
+class RequestTests(TestCase):
+    def setUp(self):
+        self.script = load_script()
+
+    def test_stalled_command_returns_after_the_time_limit(self):
+        expired = subprocess.TimeoutExpired("gh", self.script.REQUEST_TIMEOUT)
+        with patch.object(self.script.subprocess, "run", side_effect=expired) as run:
+            self.assertIsNone(self.script.gh("run", "list"))
+        self.assertEqual(run.call_args.kwargs["timeout"], self.script.REQUEST_TIMEOUT)
+
+    def test_web_request_limits_its_total_time(self):
+        with patch.object(self.script, "output", return_value='{"a": 1}') as output:
+            self.assertEqual(self.script.get_json("https://example.com"), {"a": 1})
+        self.assertIn("--max-time", output.call_args.args)
+
+    def test_unusable_web_answers_are_empty(self):
+        for body in (None, "", '{"timest', "<html>", "[]"):
+            with self.subTest(body=body):
+                with patch.object(self.script, "output", return_value=body):
+                    self.assertEqual(self.script.live_build("https://example.com"), "")
+
+    def test_dev_image_reads_the_commit_and_the_build(self):
+        answers = {
+            "/token": {"token": "t"},
+            "/manifests/dev": {"manifests": [{"digest": "sha256:image"}]},
+            "/manifests/sha256:image": {"config": {"digest": "sha256:config"}},
+            "/blobs/sha256:config": {
+                "config": {
+                    "Labels": {
+                        "org.opencontainers.image.revision": WANTED,
+                        "org.opencontainers.image.version": "0.35.0-20261226150005",
+                    }
+                }
+            },
+        }
+
+        def fake_get_json(url, *args):
+            return next(
+                (answer for part, answer in answers.items()
+                 if url.split("?")[0].endswith(part)),
+                {},
+            )
+
+        with patch.object(self.script, "get_json", fake_get_json):
+            self.assertEqual(
+                self.script.dev_image("Owner/Repo"), (WANTED, "20261226150005")
+            )
+            del answers["/blobs/sha256:config"]
+            self.assertIsNone(self.script.dev_image("Owner/Repo"))

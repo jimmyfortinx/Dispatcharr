@@ -19,7 +19,6 @@ import re
 import subprocess
 import sys
 import time
-import urllib.request
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -50,11 +49,11 @@ def git(*args: str) -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def gh(*args: str) -> str | None:
-    """Return the output of gh, or None when it fails or takes too long."""
+def output(*command: str) -> str | None:
+    """Return the output of a command, or None when it fails or takes too long."""
     try:
         result = subprocess.run(
-            ["gh", *args], check=False, capture_output=True, timeout=REQUEST_TIMEOUT
+            command, check=False, capture_output=True, timeout=REQUEST_TIMEOUT
         )
     except subprocess.TimeoutExpired:
         return None
@@ -63,10 +62,25 @@ def gh(*args: str) -> str | None:
     return result.stdout.decode("utf-8", "replace")
 
 
+def gh(*args: str) -> str | None:
+    return output("gh", *args)
+
+
+def get_json(url: str, *curl_args: str) -> dict:
+    """Return a JSON object, or {} when the server does not give a complete one."""
+    # curl limits the whole request, body included. urllib only limits each read.
+    body = output("curl", "-fsSL", "--max-time", "10", *curl_args, url)
+    try:
+        data = json.loads(body or "{}")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def dev_runs(repo: str, commit: str | None = None) -> list[dict]:
     """Return the dev pipeline runs, newest first."""
     args = ["run", "list", "-R", repo, "--workflow", WORKFLOW, "--branch", "dev"]
-    args += ["--limit", "30", "--json", "databaseId,headSha,createdAt,url"]
+    args += ["--limit", "30", "--json", "databaseId,headSha,url"]
     if commit:
         args += ["--commit", commit]
     return json.loads(gh(*args) or "[]")
@@ -80,19 +94,38 @@ def contains(repo: str, head: str, commit: str) -> bool | None:
     return None if status is None else status.strip() in ("ahead", "identical")
 
 
-def build_time(run: dict) -> str:
-    """Return the run creation time in the format of the app build timestamp."""
-    return re.sub(r"\D", "", run["createdAt"])
-
-
 def live_build(url: str) -> str:
     """Return the build timestamp of the live app, or "" when it does not answer."""
-    try:
-        with urllib.request.urlopen(f"{url}/api/core/version/", timeout=10) as response:
-            timestamp = str(json.load(response).get("timestamp"))
-    except (OSError, ValueError, AttributeError):
-        return ""
-    return timestamp if re.fullmatch(r"\d{14}", timestamp) else ""
+    return str(get_json(f"{url}/api/core/version/").get("timestamp") or "")
+
+
+def dev_image(repo: str) -> tuple[str, str] | None:
+    """Return the commit and the build timestamp written in the dev image."""
+    name = repo.lower()
+    token = get_json(f"https://ghcr.io/token?scope=repository:{name}:pull").get("token")
+    if not token:
+        return None
+    registry = f"https://ghcr.io/v2/{name}"
+    auth = ("-H", f"Authorization: Bearer {token}")
+    accept = (
+        "-H",
+        (
+            "Accept: application/vnd.oci.image.index.v1+json, "
+            "application/vnd.oci.image.manifest.v1+json"
+        ),
+    )
+    manifest = get_json(f"{registry}/manifests/dev", *auth, *accept)
+    if manifest.get("manifests"):
+        digest = manifest["manifests"][0]["digest"]
+        manifest = get_json(f"{registry}/manifests/{digest}", *auth, *accept)
+    if not manifest.get("config"):
+        return None
+    image = get_json(f"{registry}/blobs/{manifest['config']['digest']}", *auth)
+    labels = image.get("config", {}).get("Labels") or {}
+    commit = labels.get("org.opencontainers.image.revision")
+    # The version label is <version>-<build timestamp>.
+    build = labels.get("org.opencontainers.image.version", "").rpartition("-")[2]
+    return (commit, build) if commit and build else None
 
 
 def failed_tests(repo: str, job_id: int) -> list[str]:
@@ -121,8 +154,8 @@ def wait_for_run(repo: str, commit: str) -> dict:
         time.sleep(5)
 
 
-def wait_for_image(repo: str, commit: str, run: dict) -> dict:
-    """Return the run that published an image with the commit."""
+def wait_for_image(repo: str, commit: str, run: dict) -> None:
+    """Return once a run has published an image with the commit."""
     deadline = time.monotonic() + PIPELINE_TIMEOUT
     while True:
         # A request that failed is retried at the next poll.
@@ -132,7 +165,7 @@ def wait_for_image(repo: str, commit: str, run: dict) -> dict:
         )
         jobs = state.get("jobs", [])
         if any(j["name"] == PUBLISH_JOB and j["conclusion"] == "success" for j in jobs):
-            return run
+            return
 
         failed = [j for j in jobs if j["conclusion"] in ("failure", "timed_out")]
         if failed:
@@ -165,31 +198,30 @@ def wait_for_image(repo: str, commit: str, run: dict) -> dict:
         time.sleep(POLL_SECONDS)
 
 
-def wait_for_rollout(repo: str, commit: str, run: dict, url: str) -> None:
+def wait_for_rollout(repo: str, commit: str, url: str) -> None:
     deadline = time.monotonic() + ROLLOUT_TIMEOUT
     while True:
+        # Only the dev image tells which commit a build timestamp belongs to.
+        image = dev_image(repo)
         # The app is down for about a minute while its pod is replaced.
         live = live_build(url)
-        if live and live >= build_time(run):
-            # The pipeline stamps the build just after its run is created, and a
-            # newer run cancels the previous one. So the newest run created
-            # before the build is the one that made it.
-            made_by = next((r for r in dev_runs(repo) if build_time(r) <= live), None)
-            included = contains(repo, made_by["headSha"], commit) if made_by else None
+        if image and image[1] == live:
+            head = image[0]
+            included = contains(repo, head, commit)
             if included:
-                raise Finished(LIVE, f"LIVE: {made_by['headSha'][:12]} runs as build {live}")
+                raise Finished(LIVE, f"LIVE: {head[:12]} runs as build {live}")
             if included is False:
                 raise Finished(
                     NOT_LIVE,
-                    f"REPLACED: live build {live} is {made_by['headSha'][:12]}, "
+                    f"REPLACED: live build {live} is {head[:12]}, "
                     f"which does not contain {commit[:12]}",
                 )
         if time.monotonic() >= deadline:
             raise Finished(
                 NOT_LIVE,
                 f"NOT LIVE after {ROLLOUT_TIMEOUT // 60} min: live build is "
-                f"'{live or 'no answer'}', expected {build_time(run)} or later. "
-                "Check Argo CD and the pod.",
+                f"'{live or 'no answer'}', the dev image is "
+                f"'{image[1] if image else 'no answer'}'. Check Argo CD and the pod.",
             )
         time.sleep(POLL_SECONDS)
 
@@ -198,9 +230,9 @@ def watch(repo: str, commit: str, url: str) -> None:
     say(f"Commit {commit[:12]}: waiting for its pipeline")
     run = wait_for_run(repo, commit)
     say(f"Pipeline: {run['url']}")
-    run = wait_for_image(repo, commit, run)
+    wait_for_image(repo, commit, run)
     say("Image published, waiting for the rollout")
-    wait_for_rollout(repo, commit, run, url)
+    wait_for_rollout(repo, commit, url)
 
 
 def main(argv: list[str]) -> int:
