@@ -1488,7 +1488,8 @@ def process_m3u_batch_direct(account_id, batch, groups, hash_keys, compiled_filt
                 ).only(
                     'id', 'stream_hash', 'name', 'url', 'logo_url', 'tvg_id',
                     'custom_properties', 'last_seen', 'updated_at', 'm3u_account',
-                    'stream_id', 'stream_chno', 'is_stale'
+                    'stream_id', 'stream_chno', 'is_stale', 'is_adult',
+                    'channel_group_id', 'is_catchup', 'catchup_days', 'is_radio'
                 )
             )
 

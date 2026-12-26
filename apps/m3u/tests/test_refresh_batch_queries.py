@@ -46,3 +46,55 @@ class UnchangedStreamRefreshQueryTests(TransactionTestCase):
             self._refresh_unchanged_query_count(1),
             self._refresh_unchanged_query_count(20),
         )
+
+
+class LegacyStalkerRefreshQueryTests(TransactionTestCase):
+    """Rows matched by provider identity, because their stored hash is outdated."""
+
+    def _refresh_legacy_query_count(self, stream_count):
+        account = M3UAccount.objects.create(
+            name=f"legacy-{stream_count}",
+            account_type=M3UAccount.Types.STALKER,
+            server_url="http://portal.example.test/c/",
+        )
+        group = ChannelGroup.objects.create(name=f"legacy-{stream_count}")
+        batch = [
+            {
+                "name": f"Stream {index}",
+                "url": "http://portal.example.test/load.php",
+                "attributes": {
+                    "group-title": group.name,
+                    "stalker_channel_id": str(index + 1),
+                },
+            }
+            for index in range(stream_count)
+        ]
+
+        def refresh():
+            return process_m3u_batch_direct(
+                account.id, batch, {group.name: group.id}, ["url"],
+                compiled_filters=[],
+            )
+
+        refresh()
+        streams = Stream.objects.filter(m3u_account=account)
+        ids = set(streams.values_list("id", flat=True))
+        self.assertEqual(len(ids), stream_count)
+        for stream_id in ids:
+            streams.filter(id=stream_id).update(
+                stream_hash=f"outdated-{stream_id}", is_adult=True, is_catchup=True,
+            )
+        with CaptureQueriesContext(connection) as queries:
+            result = refresh()
+        self.assertIn(f"{stream_count} updated", result)
+        # The same rows are kept, with their new hash.
+        self.assertEqual(set(streams.values_list("id", flat=True)), ids)
+        self.assertFalse(streams.filter(stream_hash__startswith="outdated-").exists())
+        self.assertFalse(streams.filter(is_adult=True).exists())
+        return len(queries.captured_queries)
+
+    def test_query_count_does_not_grow_with_stream_count(self):
+        self.assertEqual(
+            self._refresh_legacy_query_count(1),
+            self._refresh_legacy_query_count(20),
+        )
