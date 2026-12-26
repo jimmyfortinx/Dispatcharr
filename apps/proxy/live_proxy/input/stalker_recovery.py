@@ -3,7 +3,7 @@
 import time
 from collections import OrderedDict, deque
 
-from apps.proxy.ts_psi import TS_PACKET_SIZE
+from apps.proxy.ts_psi import TS_PACKET_SIZE, TS_SYNC_BYTE, find_ts_sync
 
 from ..relay import VideoReplayProbe, pcr_gap_seconds
 
@@ -38,6 +38,8 @@ class StalkerRecovery:
         self._probe = VideoReplayProbe()
         self._edge = None
         self._last_packet_at = None
+        self._tail = b""
+        self._synced = False
         self.seconds = 0.0
 
     @property
@@ -81,8 +83,8 @@ class StalkerRecovery:
             return None
         return max(0.0, self.read_deadline - max(time.monotonic(), self._playable_until))
 
-    def feed(self, packets):
-        """Consume packet-aligned reads. A PES may span several socket reads."""
+    def feed(self, data):
+        """Consume one socket read. Packets and PES may span several reads."""
         now = time.monotonic()
         # Only learn pauses that ended with data on the very same socket.
         # Keep the cadence across opens, but exclude time spent reconnecting.
@@ -95,11 +97,7 @@ class StalkerRecovery:
                 )
         self._last_packet_at = now
         before = self.seconds
-        probe = self._probe
-        for pos in range(0, len(packets) - TS_PACKET_SIZE + 1, TS_PACKET_SIZE):
-            sample = probe.timed_video_sample(packets, pos)
-            if sample is not None:
-                self._picture(*sample)
+        self._read_packets(data)
 
         fresh = self.seconds - before
         if self.deadline is not None and fresh > 0 and now < self.read_deadline:
@@ -107,6 +105,37 @@ class StalkerRecovery:
             # equally so the remaining retry budget can never increase.
             self._playable_until = max(self._playable_until, now) + fresh
             self.deadline += fresh
+
+    def _read_packets(self, data):
+        """Sample every whole packet and keep the incomplete one for the next read.
+
+        The buffer cuts 188-byte blocks from the first byte received. After a
+        text preamble or a partial first packet, every block of the connection
+        is off the real packet boundary.
+        """
+        if self._tail:
+            data = self._tail + data
+        probe = self._probe
+        pos = 0
+        while pos + TS_PACKET_SIZE <= len(data):
+            if not self._synced:
+                skip = find_ts_sync(data[pos:])
+                if skip < 0:
+                    # A boundary needs three sync bytes, so it can still start
+                    # in the last two packet lengths.
+                    pos = max(pos, len(data) - 2 * TS_PACKET_SIZE)
+                    break
+                pos += skip
+                self._synced = True
+            # Off the boundary, this drops the unfinished PES sample.
+            sample = probe.timed_video_sample(data, pos)
+            if data[pos] != TS_SYNC_BYTE:
+                self._synced = False
+                continue
+            if sample is not None:
+                self._picture(*sample)
+            pos += TS_PACKET_SIZE
+        self._tail = data[pos:]
 
     def _picture(self, fingerprint, pts):
         # Do not credit repeated footage, even if its timestamps were rewritten.
