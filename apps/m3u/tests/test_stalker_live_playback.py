@@ -704,6 +704,74 @@ class StalkerPhase5PreviewTests(TestCase):
         mock_create_link.assert_called_once()
         mock_get_fresh_cmd.assert_not_called()
 
+    def test_reconnect_uses_changed_command_once_with_remaining_link_budget(self):
+        portal = "http://portal.example.com/portal.php"
+        client = StalkerClient(server_url=portal, mac="")
+        stale = {"js": {"cmd": "ffmpeg http://media.example.com/?stream=&token=private"}}
+        catalog = {"js": {"data": [{"id": "7", "cmd": "new-command"}]}}
+        good = {"js": {"cmd": "ffmpeg http://media.example.com/?stream=42"}}
+        with (
+            patch.object(client, "prepare_playback_session") as auth,
+            patch.object(client, "_request", side_effect=[stale] * 3 + [catalog, good]) as request,
+            self.assertLogs("apps.m3u.stalker", "INFO") as logs,
+        ):
+            link = client.resolve_playback_url(
+                portal, {"stalker_channel_id": "7", "cmd": "old-command"}, reconnect=True
+            )
+        self.assertEqual(link, "http://media.example.com/?stream=42")
+        auth.assert_called_once()
+        self.assertEqual(request.call_count, 5)
+        self.assertEqual(request.call_args_list[3].kwargs["query"]["action"], "get_all_channels")
+        self.assertIn("cmd=new-command", request.call_args.args[1])
+        output = " ".join(logs.output)
+        self.assertIn("reason=empty", output)
+        self.assertIn("recovered", output)
+        for private in ("old-command", "new-command", "private", "media.example.com"):
+            self.assertNotIn(private, output)
+
+    def test_reconnect_does_not_loop_or_reauthenticate_after_bad_refresh(self):
+        portal = "http://portal.example.com/portal.php"
+        bad = {"js": {"cmd": "http://media.example.com/?stream=bad:80/x"}}
+        for fresh, extra_requests in (("same", 0), ("changed", 1), (StalkerError("failed"), 0)):
+            with self.subTest(fresh=fresh):
+                client = StalkerClient(server_url=portal, mac="")
+                with (
+                    patch.object(client, "prepare_playback_session") as auth,
+                    patch.object(client, "_request", return_value=bad) as request,
+                    patch.object(client, "get_fresh_channel_cmd", side_effect=[fresh]) as refresh,
+                    self.assertLogs("apps.m3u.stalker", "INFO") as logs,
+                    self.assertRaises(StalkerMalformedLinkError),
+                ):
+                    client.resolve_playback_url(portal, {"cmd": "same", "id": "7"}, reconnect=True)
+                self.assertIn("reason=url_fragment", " ".join(logs.output))
+                refresh.assert_called_once()
+                auth.assert_called_once()
+                self.assertEqual(request.call_count, 3 + extra_requests)
+
+    def test_refresh_shares_link_deadline_and_respects_shorter_outer_timeout(self):
+        portal = "http://portal.example.com/portal.php"
+        client = StalkerClient(server_url=portal, mac="")
+        with (
+            patch.object(client, "prepare_playback_session"),
+            patch.object(client, "create_link", side_effect=StalkerMalformedLinkError("bad")),
+            patch.object(client, "get_fresh_channel_cmd", side_effect=lambda *a: gevent.sleep(1)) as lookup,
+            patch("apps.m3u.stalker.CREATE_LINK_RETRY_BUDGET_SECONDS", 0.05),
+            patch("apps.m3u.stalker.time.monotonic", side_effect=[0, 0.06]),
+            self.assertRaises(StalkerMalformedLinkError),
+        ):
+            client.resolve_playback_url(portal, {"cmd": "old", "id": "7"}, reconnect=True)
+        lookup.assert_not_called()
+        with (
+            patch.object(client, "prepare_playback_session"),
+            patch.object(client, "create_link", side_effect=StalkerMalformedLinkError("bad")),
+            patch.object(client, "get_fresh_channel_cmd", side_effect=lambda *a: gevent.sleep(1)),
+            patch("apps.m3u.stalker.CREATE_LINK_RETRY_BUDGET_SECONDS", 0.05),
+        ):
+            with self.assertRaises(StalkerMalformedLinkError):
+                client.resolve_playback_url(portal, {"cmd": "old", "id": "7"}, reconnect=True)
+            with self.assertRaises(gevent.Timeout), gevent.Timeout(0.005):
+                client.resolve_playback_url(portal, {"cmd": "old", "id": "7"}, reconnect=True)
+
     def test_create_link_retries_until_portal_returns_valid_link(self):
         garbled = (
             "ffmpeg http://mag.portal.example:80/play/live.php?mac=00:1A:79:00:00:40"

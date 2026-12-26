@@ -53,13 +53,15 @@ CREATE_LINK_RETRY_BUDGET_SECONDS = 4.0
 STREAM_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
-def _has_usable_stream_id(resolved_url):
-    """Return False when the link has a ``stream`` parameter that is empty or malformed."""
+def _stream_id_error(resolved_url):
+    """Classify the failure without exposing any part of the playback link."""
     query = urlparse(resolved_url).query
-    values = parse_qs(query, keep_blank_values=True).get("stream")
-    if values is None:
-        return True
-    return all(STREAM_ID_PATTERN.fullmatch(value) for value in values)
+    for value in parse_qs(query, keep_blank_values=True).get("stream", []):
+        if not value:
+            return "empty"
+        if not STREAM_ID_PATTERN.fullmatch(value):
+            return "url_fragment" if any(c in value for c in "/:?") else "invalid_characters"
+    return None
 
 
 class StalkerError(Exception):
@@ -69,8 +71,8 @@ class StalkerError(Exception):
 class StalkerMalformedLinkError(StalkerError):
     """create_link kept returning a link with an empty or malformed stream id.
 
-    Not recoverable through a session or command refresh: the portal answers,
-    but with a bad link. ``resolved_url`` holds the last link it returned.
+    The portal answered, so do not reauthenticate. A reconnect can still try
+    a changed channel command. ``resolved_url`` holds the last link returned.
     """
 
     def __init__(self, message, resolved_url=None):
@@ -1034,9 +1036,14 @@ class StalkerClient:
         cached_cmd_error = None
 
         if cached_cmd:
+            started = time.monotonic()
             try:
                 return self._create_link_for_playback(portal_url, cached_cmd, allow_malformed, reconnect)
             except StalkerMalformedLinkError:
+                if reconnect:
+                    link = self._retry_changed_live_cmd(portal_url, channel_metadata, cached_cmd, started)
+                    if link:
+                        return link
                 raise
             except StalkerError as exc:
                 cached_cmd_error = exc
@@ -1054,6 +1061,47 @@ class StalkerClient:
         if cached_cmd_error is not None and fresh_cmd == cached_cmd:
             raise cached_cmd_error
         return self._create_link_for_playback(portal_url, fresh_cmd, allow_malformed, reconnect)
+
+    def _retry_changed_live_cmd(self, portal_url, metadata, cached_cmd, started):
+        """Spend only the unused create_link budget on one lookup and one new link."""
+        deadline = started + CREATE_LINK_RETRY_BUDGET_SECONDS
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logger.info("Stalker live command refresh skipped: link budget exhausted")
+            return None
+        # The regular catalog adapter retries reads. Use an isolated session
+        # with no implicit retries and keep the caller's outer deadline active.
+        candidate = copy(self)
+        outcome = "deadline"
+        try:
+            with requests.Session() as session, gevent.Timeout(remaining, False):
+                session.trust_env = self.session.trust_env
+                session.cookies = self.session.cookies.copy()
+                candidate.session = session
+                candidate.timeout = min(self.timeout, remaining)
+                fresh_cmd = candidate.get_fresh_channel_cmd(portal_url, metadata)
+                if not fresh_cmd or fresh_cmd == cached_cmd:
+                    outcome = "no_change"
+                    return None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                candidate.timeout = min(self.timeout, remaining)
+                link = candidate.create_link(portal_url, fresh_cmd, max_attempts=1)
+                self.session.cookies.update(session.cookies)
+                outcome = "recovered"
+                return link
+        except StalkerMalformedLinkError:
+            outcome = "still_malformed"
+        except StalkerError:
+            # Preserve the original failure and never log the portal response.
+            outcome = "portal_error"
+        finally:
+            logger.info(
+                "Stalker live command refresh after malformed link: %s, total link time %.3fs",
+                outcome, time.monotonic() - started,
+            )
+        return None
 
     def _create_link_for_playback(self, portal_url, cmd, allow_malformed, reconnect):
         if reconnect:
@@ -1189,7 +1237,8 @@ class StalkerClient:
         # Transport failures do not invalidate the portal token.
         raise StalkerError("Stalker reconnect transport budget exhausted.")
 
-    def create_link(self, portal_url, cmd, allow_malformed=False, *, reconnect=False):
+    def create_link(self, portal_url, cmd, allow_malformed=False, *, reconnect=False,
+                    max_attempts=CREATE_LINK_ATTEMPTS):
         normalized_cmd = str(cmd or "").strip()
         if not normalized_cmd:
             raise StalkerError("Stalker stream is missing the source command.")
@@ -1212,7 +1261,8 @@ class StalkerClient:
         # move on to the next stream quickly. Cold start (allow_malformed) keeps
         # a single call and hands the link over: the stream manager retries it.
         portal_host = urlparse(portal_url).hostname or "portal"
-        max_attempts = 1 if allow_malformed else CREATE_LINK_ATTEMPTS
+        if allow_malformed:
+            max_attempts = 1
         started = time.monotonic()
         resolved_url = None
         for attempt in range(1, max_attempts + 1):
@@ -1234,14 +1284,16 @@ class StalkerClient:
                     raise
                 # The first link was malformed; a failed retry does not change that.
                 break
-            if _has_usable_stream_id(resolved_url):
+            reason = _stream_id_error(resolved_url)
+            if reason is None:
                 return resolved_url
             logger.warning(
                 "Stalker create_link returned a link with an empty or malformed stream id "
-                "from %s (attempt %s/%s)",
+                "from %s (attempt %s/%s, reason=%s)",
                 portal_host,
                 attempt,
                 max_attempts,
+                reason,
             )
 
         if allow_malformed:

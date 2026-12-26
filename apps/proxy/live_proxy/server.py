@@ -32,6 +32,21 @@ from .utils import get_logger
 
 logger = get_logger()
 
+# A monitor snapshot can outlive a restart, an ownership change or an
+# explicit stop. Claim only the same failure after the input has published
+# its disconnect signal. New requests remain gated until normal teardown.
+_CLAIM_FAILED_CHANNEL = """
+if redis.call('GET', KEYS[1]) ~= ARGV[1]
+    or redis.call('HGET', KEYS[2], 'state') ~= 'error'
+    or redis.call('HGET', KEYS[2], 'error_time') ~= ARGV[2]
+    or redis.call('EXISTS', KEYS[3]) == 0 then
+    return 0
+end
+redis.call('HSET', KEYS[2], 'state', 'stopping', 'state_changed_at', ARGV[3])
+return 1
+"""
+
+
 class ProxyServer:
     """Manages TS proxy server instance with worker coordination"""
     _instance = None
@@ -1322,6 +1337,29 @@ class ProxyServer:
         from .services.channel_service import ChannelService
         return ChannelService.stop_channel(channel_id)
 
+    def _finish_failed_channel(self, channel_id, metadata):
+        """Release failed inputs without waiting for HLS ghost detection and idle grace."""
+        failed_at = metadata.get(ChannelMetadataField.ERROR_TIME)
+        if (
+            not failed_at
+            or channel_id in self._stopping_channels
+            or channel_id in self._channels_setting_up
+            or channel_id in self._live_stream_managers
+        ):
+            return False
+        claimed = self.redis_client.eval(
+            _CLAIM_FAILED_CHANNEL, 3,
+            RedisKeys.channel_owner(channel_id),
+            RedisKeys.channel_metadata(channel_id),
+            RedisKeys.channel_stopping(channel_id),
+            self.worker_id, failed_at, str(time.time()),
+        )
+        if not claimed:
+            return False
+        logger.info("Cleaning up failed channel %s for a fresh playback request", channel_id)
+        self._coordinated_stop_channel(channel_id)
+        return True
+
     def _force_clear_channel_clients(self, channel_id):
         """Remove all client entries from Redis for a wedged channel."""
         if not self.redis_client:
@@ -1904,6 +1942,13 @@ class ProxyServer:
             # Stop new chunk writes before Redis cleanup; do not block on ffmpeg join yet.
             self._signal_upstream_shutdown(channel_id)
 
+            # Retire the failed HLS playlist while the stop marker still gates
+            # playback. A late segmenter cleanup could delete the next session.
+            if was_owner and channel_id not in self._live_stream_managers:
+                for fmt in list(self.output_managers.get(channel_id, {})):
+                    if self._parse_output_key(fmt)[0] == "hls":
+                        self.stop_output_format(channel_id, fmt)
+
             # Release profile slots and delete Redis keys before any blocking local stop.
             # A concurrent disconnect + cleanup-thread stop used to wedge here behind a
             # 2s stderr join, never reaching scan/delete (bare buffer:index with TTL -1).
@@ -1993,6 +2038,11 @@ class ProxyServer:
                                 metadata_key = RedisKeys.channel_metadata(channel_id)
                                 metadata = self.redis_client.hgetall(metadata_key)
                                 channel_state = self._monitor_channel_state(metadata)
+
+                            if channel_state == ChannelState.ERROR and self._finish_failed_channel(
+                                channel_id, metadata
+                            ):
+                                continue
 
                             # Check if channel has any clients left
                             total_clients = 0
@@ -2522,10 +2572,19 @@ class ProxyServer:
                         RedisKeys.events_channel(channel_id),
                     ]
 
+                    # A channel with many segments spans multiple SCAN pages.
+                    # Keep new owners out until the last page has been deleted.
+                    stop_key = RedisKeys.channel_stopping(channel_id)
+                    deferred_stop = None
                     for pattern in patterns:
                         cursor = 0
                         while True:
                             cursor, keys = self.redis_client.scan(cursor, match=pattern, count=100)
+                            if keys and channel_id in self._stopping_channels:
+                                marker = stop_key.encode() if isinstance(keys[0], bytes) else stop_key
+                                if marker in keys:
+                                    deferred_stop = marker
+                                    keys = [key for key in keys if key != marker]
                             if keys:
                                 self.redis_client.delete(*keys)
                                 total_deleted += len(keys)
@@ -2533,6 +2592,8 @@ class ProxyServer:
                             if cursor == 0:
                                 break
 
+                    if deferred_stop is not None:
+                        total_deleted += self.redis_client.delete(deferred_stop)
                     logger.info(f"Cleaned up {total_deleted} Redis keys for channel {channel_id}")
                 except Exception as e:
                     logger.error(f"Error cleaning Redis keys for channel {channel_id}: {e}")

@@ -1,14 +1,21 @@
 """Intentional shutdown must not publish a stream failure during cleanup."""
 
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 
 from apps.proxy.live_proxy.constants import ChannelMetadataField, ChannelState
 from apps.proxy.live_proxy.input.manager import StreamManager
 from apps.proxy.live_proxy.redis_keys import RedisKeys
 from apps.proxy.live_proxy.server import ProxyServer
+from apps.proxy.live_proxy.services.channel_service import ChannelService
+from apps.proxy.live_proxy.tests.test_ghost_session_cleanup import make_proxy_server
+from apps.proxy.live_proxy.tests.test_hls_cold_start_lua import _connect
+from apps.proxy.live_proxy.views import _channel_setup_needed
 
 
 class StreamManagerShutdownTests(TestCase):
@@ -125,3 +132,99 @@ class StreamManagerShutdownTests(TestCase):
         self.redis.hget.return_value = ChannelState.ACTIVE.encode()
         self.manager.run()
         self.assert_no_failure_published()
+
+
+class FailedChannelCleanupTests(SimpleTestCase):
+    """Exercise the owner monitor's failure claim against isolated Redis keys."""
+
+    def setUp(self):
+        self.redis = _connect()
+        if self.redis is None:
+            self.skipTest("Redis is not reachable")
+        self.addCleanup(self.redis.close)
+        self.channel = uuid.uuid4().hex
+        self.server = make_proxy_server(self.redis)
+        self.server.stream_managers[self.channel] = Mock()
+        self.server.client_managers[self.channel] = Mock()
+        self.enterContext(patch.object(ProxyServer, "get_instance", return_value=self.server))
+        self.release = self.enterContext(patch.object(self.server, "_release_stream_resources"))
+        self.enterContext(patch.object(self.server, "_log_channel_stop_event"))
+        self.owner = RedisKeys.channel_owner(self.channel)
+        self.metadata = RedisKeys.channel_metadata(self.channel)
+        self.stopping = RedisKeys.channel_stopping(self.channel)
+        self.clients = RedisKeys.clients(self.channel)
+        self.addCleanup(self.redis.delete, self.owner, self.metadata, self.stopping, self.clients)
+        self.redis.set(self.owner, self.server.worker_id)
+        self.redis.sadd(self.clients, "viewer")
+        self.snapshot = {"state": ChannelState.ERROR, "error_time": "1000.5"}
+        self.redis.hset(self.metadata, mapping=self.snapshot)
+        self.redis.setex(self.stopping, 60, "true")
+
+    def test_error_releases_channel_while_viewer_is_still_registered(self):
+        gated = []
+        output = Mock()
+        output.stop.side_effect = lambda: gated.append(
+            ChannelService.is_channel_unavailable_for_new_clients(self.channel)
+        )
+        self.server.output_managers[self.channel] = {"hls": output}
+        self.assertTrue(self.server._finish_failed_channel(self.channel, self.snapshot))
+        self.assertEqual(gated, [True])
+        self.release.assert_called_once_with(self.channel)
+        self.assertFalse(self.redis.exists(self.owner, self.metadata, self.stopping, self.clients))
+        self.assertFalse(ChannelService.is_channel_unavailable_for_new_clients(self.channel))
+        self.assertTrue(_channel_setup_needed(self.server, self.channel)[0])
+        follower = make_proxy_server(self.redis)
+        follower.worker_id = "other-worker"
+        ready = Barrier(2, timeout=5)
+
+        def reconnect(server):
+            ready.wait()
+            return server.try_acquire_ownership(self.channel)
+
+        workers = [self.server, follower]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(reconnect, workers))
+        self.assertEqual(results.count(True), 1)
+        self.assertFalse(self.server._finish_failed_channel(self.channel, self.snapshot))
+        self.assertEqual(self.redis.get(self.owner), workers[results.index(True)].worker_id)
+
+    def test_stale_failure_cannot_stop_a_replacement_or_manual_shutdown(self):
+        for state, timestamp, worker in (
+            (ChannelState.ACTIVE, "1000.5", self.server.worker_id),
+            (ChannelState.STOPPING, "1000.5", self.server.worker_id),
+            (ChannelState.ERROR, "1000.6", self.server.worker_id),
+            (ChannelState.ERROR, "1000.5", "other-worker"),
+        ):
+            with self.subTest(state=state, timestamp=timestamp, worker=worker):
+                self.redis.hset(self.metadata, mapping={"state": state, "error_time": timestamp})
+                self.redis.set(self.owner, worker)
+                self.assertFalse(self.server._finish_failed_channel(self.channel, self.snapshot))
+                self.assertEqual(self.redis.hget(self.metadata, "state"), state)
+                self.assertTrue(self.redis.exists(self.stopping))
+        self.release.assert_not_called()
+
+    def test_new_requests_stay_blocked_through_the_last_cleanup_page(self):
+        self.server._stopping_channels.add(self.channel)
+        blocked = []
+
+        def scan(cursor, match, count):
+            if match == RedisKeys.events_channel(self.channel):
+                return 0, []
+            if cursor == 0:
+                return 1, [self.stopping, self.owner]
+            blocked.append(bool(self.redis.exists(self.stopping)))
+            return 0, [self.metadata, self.clients]
+
+        with patch.object(self.redis, "scan", side_effect=scan):
+            self.assertEqual(self.server._clean_redis_keys(self.channel), 4)
+        self.assertEqual(blocked, [True])
+        self.assertFalse(self.redis.exists(self.stopping))
+
+    def test_waits_for_failure_signal_and_claims_each_failure_only_once(self):
+        self.redis.delete(self.stopping)
+        self.assertFalse(self.server._finish_failed_channel(self.channel, self.snapshot))
+        self.redis.setex(self.stopping, 60, "true")
+        with patch.object(self.server, "_coordinated_stop_channel") as stop:
+            self.assertTrue(self.server._finish_failed_channel(self.channel, self.snapshot))
+            self.assertFalse(self.server._finish_failed_channel(self.channel, self.snapshot))
+        stop.assert_called_once_with(self.channel)
