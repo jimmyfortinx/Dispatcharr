@@ -155,6 +155,20 @@ class StalkerRecoveryTests(SimpleTestCase):
                     self.assertTrue(state.established)
                     self.assertAlmostEqual(state.seconds, aligned.seconds)
 
+    def test_unaligned_stream_that_ends_abruptly_misses_one_picture_at_most(self):
+        # The buffer never completes the block that holds the last packet.
+        state = StalkerRecovery()
+        self._feed_as_buffer(state, b"PHP\n" + burst(0))
+        self.assertGreaterEqual(state.seconds, 29.5)
+
+    def test_two_aligned_packets_are_enough_to_find_a_picture(self):
+        picture = group(0, range(1))[:2 * TS_PACKET_SIZE]
+        for packets_per_read in (1, 2):
+            with self.subTest(packets_per_read=packets_per_read):
+                state = StalkerRecovery()
+                self._feed_as_buffer(state, picture, packets_per_read)
+                self.assertTrue(state.established)
+
     def test_each_connection_finds_its_own_packet_boundary(self):
         state = StalkerRecovery()
         self._feed_as_buffer(state, b"PHP\n" + burst(0) + TABLES)

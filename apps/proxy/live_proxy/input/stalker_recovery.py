@@ -7,6 +7,8 @@ from apps.proxy.ts_psi import TS_PACKET_SIZE, TS_SYNC_BYTE, find_ts_sync
 
 from ..relay import VideoReplayProbe, pcr_gap_seconds
 
+_TWO_SYNC_BYTES = bytes((TS_SYNC_BYTE, TS_SYNC_BYTE))
+
 
 class StalkerRecovery:
     """Track new video across connections without retaining the video itself."""
@@ -120,6 +122,8 @@ class StalkerRecovery:
         while pos + TS_PACKET_SIZE <= len(data):
             if not self._synced:
                 skip = find_ts_sync(data[pos:])
+                if skip < 0 and data[pos::TS_PACKET_SIZE] == _TWO_SYNC_BYTES:
+                    skip = 0  # Only two packets so far, both on the boundary.
                 if skip < 0:
                     # A boundary needs three sync bytes, so it can still start
                     # in the last two packet lengths.
