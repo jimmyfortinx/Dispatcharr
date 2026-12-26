@@ -336,3 +336,44 @@ class StalkerRecoveryTests(SimpleTestCase):
         refresh.assert_called_once_with(reason="health_reconnect")
         close.assert_not_called()
         connect.assert_not_called()
+
+    @patch("apps.proxy.live_proxy.input.manager.minimum_reserve", return_value=28)
+    def test_reserve_permits_only_one_extra_link_request(self, _estimate):
+        sm = manager()
+        original = sm.url
+        new = "http://example.com/new.ts"
+        opens = self._run_retries(sm, [{"error": "timeout"}] * 3 + [{"url": new}])
+        self.assertEqual(opens, [(100, original, {}), (100, new, {})])
+
+    @patch("apps.proxy.live_proxy.input.manager.minimum_reserve", return_value=10)
+    def test_switch_margin_never_grants_extra_attempt(self, _estimate):
+        sm = manager()
+        self._run_retries(sm, [{"error": "timeout"}] * 3)
+
+    @patch("apps.proxy.live_proxy.input.manager.minimum_reserve", return_value=38)
+    def test_seek_during_backoff_revokes_extension(self, estimate):
+        sm = manager()
+        sm._on_packets_received(burst(0))
+        for _ in range(4):
+            sm._record_connection_failure()
+        self.assertFalse(sm._recovery_exhausted())
+        estimate.return_value = None
+        with patch.object(sm, "_refresh_runtime_stream_url") as resolve:
+            self.assertFalse(sm._refresh_retry_url())
+            resolve.assert_not_called()
+
+    @patch("apps.proxy.live_proxy.input.stalker_recovery.time")
+    def test_estimate_has_margin_and_fixed_ceiling(self, clock):
+        clock.monotonic.return_value = 100
+        state = StalkerRecovery()
+        state.feed(burst(0))
+        state.failed()
+        state.set_reserve(40, 1)
+        self.assertEqual(state.remaining(), 30)
+        clock.monotonic.return_value = 117
+        state.set_reserve(14, 4)
+        self.assertEqual(state.remaining(), 4)
+        state.set_reserve(45, 4)
+        self.assertEqual(state.remaining(), 28)
+        clock.monotonic.return_value = 145
+        self.assertEqual(state.remaining(), 0)

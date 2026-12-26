@@ -45,6 +45,7 @@ redis.call(
   'user_id', ARGV[5]
 )
 redis.call('EXPIRE', session_key, tonumber(ARGV[4]))
+redis.call('HDEL', client_key, 'hls_high', 'hls_until', 'hls_run', 'hls_edge')
 redis.call('HSET', client_key, 'hls_token', ARGV[3])
 redis.call('EXPIRE', client_key, tonumber(ARGV[4]))
 return 1

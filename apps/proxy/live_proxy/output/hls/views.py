@@ -49,6 +49,7 @@ from ...redis_keys import RedisKeys
 from ...server import ProxyServer
 from ...services.channel_service import ChannelService
 from ...utils import get_logger
+from .reserve import HLS_STALE_PLAYLIST_SECONDS, record_segment
 from .segmenter import render_media_playlist
 from .session import (
     claim_abandoned_session,
@@ -60,10 +61,6 @@ from .waiters import register_playlist_waiter, unregister_playlist_waiter
 
 logger = get_logger()
 
-# A playlist descriptor that has not been rewritten for this long has no
-# segmenter behind it any more (worker gone, thread dead). Scaled up for
-# configurations with long segments, where legitimate gaps are longer.
-HLS_STALE_PLAYLIST_SECONDS = 45
 # Once channel input is live, how long to keep waiting for the output to
 # publish its first playlist (the media-duration gate). Counted from the
 # moment the channel was first seen ready, not from request start, so time
@@ -450,7 +447,7 @@ def _serve_hls_segment(token, seq):
     loaded, error = _load_live_session(redis_client, token)
     if error is not None:
         return error
-    channel_id, _client_id, client_hash = loaded
+    channel_id, client_id, client_hash = loaded
     fmt = _resolved_format(client_hash)
 
     redis_buffer = RedisClient.get_buffer()
@@ -458,6 +455,7 @@ def _serve_hls_segment(token, seq):
         return JsonResponse({"error": "Proxy unavailable"}, status=503)
 
     data = redis_buffer.get(RedisKeys.output_buffer_chunk(channel_id, fmt, int(seq)))
+    record_segment(redis_client, channel_id, client_id, fmt, token, seq, available=bool(data))
     if not data:
         # Expired out of the rolling window (player fell too far behind).
         return JsonResponse({"error": "Segment expired"}, status=404)

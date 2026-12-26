@@ -13,6 +13,8 @@ class StalkerRecovery:
 
     MAX_RETRIES = 3
     RECOVERY_SECONDS = 20.0
+    MAX_RECOVERY_SECONDS = 45.0
+    SWITCH_MARGIN = 10.0
     HISTORY_SIZE = 8192
     SILENCE_SECONDS = 5.0
     GAP_MARGIN_SECONDS = 1.5
@@ -26,6 +28,9 @@ class StalkerRecovery:
 
     def clear_budget(self):
         self.deadline = None
+        self._hard_stop = None
+        self._reserve_until = None
+        self._extra_attempt = False
         self._playable_until = 0.0
 
     def opened(self):
@@ -45,16 +50,36 @@ class StalkerRecovery:
         now = time.monotonic()
         if self.deadline is None:
             self.deadline = now + self.RECOVERY_SECONDS
+            self._hard_stop = now + self.MAX_RECOVERY_SECONDS
         else:
             # Spend only the pause that actually elapsed. An early EOF must
             # not turn unplayed media into extra time for the portal call.
             self.deadline -= max(0.0, self._playable_until - now)
         self._playable_until = 0.0
 
+    def set_reserve(self, seconds, attempt):
+        """An estimate may extend normal recovery, never shorten its first three tries."""
+        self._extra_attempt = attempt > self.MAX_RETRIES
+        self._reserve_until = None
+        if seconds is not None and seconds > self.SWITCH_MARGIN:
+            self._reserve_until = time.monotonic() + seconds - self.SWITCH_MARGIN
+
+    @property
+    def retry_limit(self):
+        return self.MAX_RETRIES + int(self._reserve_until is not None)
+
+    @property
+    def read_deadline(self):
+        if self.deadline is None:
+            return None
+        # Do not add input video time to a reserve already measured at output.
+        base = 0.0 if self._extra_attempt else self.deadline
+        return min(self._hard_stop, max(base, self._reserve_until or 0.0))
+
     def remaining(self):
         if self.deadline is None:
             return None
-        return max(0.0, self.deadline - max(time.monotonic(), self._playable_until))
+        return max(0.0, self.read_deadline - max(time.monotonic(), self._playable_until))
 
     def feed(self, packets):
         """Consume packet-aligned reads. A PES may span several socket reads."""
@@ -77,7 +102,7 @@ class StalkerRecovery:
                 self._picture(*sample)
 
         fresh = self.seconds - before
-        if self.deadline is not None and fresh > 0 and now < self.deadline:
+        if self.deadline is not None and fresh > 0 and now < self.read_deadline:
             # A burst can cover a later quiet period. Advance both clocks
             # equally so the remaining retry budget can never increase.
             self._playable_until = max(self._playable_until, now) + fresh

@@ -17,6 +17,7 @@ from apps.proxy.config import TSConfig as Config
 from apps.channels.models import Channel, Stream
 from apps.m3u.models import M3UAccount
 from .stalker_recovery import StalkerRecovery
+from ..output.hls.reserve import minimum_reserve
 from ..utils import log_system_event
 from .ingest_lag import (
     ADOPT_CUSHION_SECONDS,
@@ -529,17 +530,32 @@ class StreamManager:
         recovery = self._stalker_recovery
         return recovery is not None and recovery.established
 
+    def _update_hls_reserve(self, *, report=False):
+        recovery = self._stalker_recovery
+        if not recovery or recovery.deadline is None:
+            return
+        estimate = minimum_reserve(getattr(self.buffer, "redis_client", None), self.channel_id)
+        recovery.set_reserve(estimate, self.retry_count)
+        if report and self.retry_count <= recovery.MAX_RETRIES + 1:
+            logger.info(
+                "Stalker HLS reserve for channel %s: estimate=%s, attempt=%d, remaining=%.2fs",
+                self.channel_id, "unknown" if estimate is None else f"{estimate:.2f}s",
+                self.retry_count, recovery.remaining(),
+            )
+
     def _recovery_exhausted(self, delay=0):
         recovery = self._stalker_recovery
         if not self._prefer_same_stream():
             return False
         remaining = recovery.remaining()
-        return self.retry_count > recovery.MAX_RETRIES or (
+        return self.retry_count > recovery.retry_limit or (
             remaining is not None and remaining <= delay
         )
 
     def _refresh_retry_url(self):
         """Bound portal resolution as well as the subsequent wait for media."""
+        # A viewer may have sought or joined during backoff.
+        self._update_hls_reserve()
         recovery = self._stalker_recovery
         remaining = recovery.remaining() if recovery else None
         if remaining is None:
@@ -549,10 +565,12 @@ class StreamManager:
             return False
         logger.info(
             "Stalker recovery for channel %s: retry %d/%d, %.2fs remaining",
-            self.channel_id, self.retry_count, min(recovery.MAX_RETRIES, self.max_retries - 1), remaining,
+            self.channel_id, self.retry_count, min(recovery.retry_limit, self.max_retries - 1), remaining,
         )
         with gevent.Timeout(remaining, False):
             resolved = self._refresh_runtime_stream_url(reason="retry")
+            if resolved:
+                self._update_hls_reserve()
             return resolved and recovery.remaining() > 0
         return False
 
@@ -587,6 +605,7 @@ class StreamManager:
             self._stalker_recovery.failed()
         self._last_failure_time = now
         self.retry_count += 1
+        self._update_hls_reserve(report=True)
         return self.retry_count
 
     def _clear_connection_failure_history(self):
@@ -3819,7 +3838,7 @@ class StreamManager:
                 # return to normal health monitoring until the next outage.
                 # A blocking read can span both playback and the time left
                 # for recovery, subject to the normal chunk timeout.
-                remaining = recovery.deadline - time.monotonic()
+                remaining = recovery.read_deadline - time.monotonic()
                 if remaining <= 0:
                     self.needs_reconnect = True
                     return False
