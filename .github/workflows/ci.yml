@@ -261,6 +261,8 @@ jobs:
           echo "index_digest=${INDEX_DIGEST}" >> "$GITHUB_OUTPUT"
 
       - name: Delete older images
+        # The new image is already published at this point.
+        continue-on-error: true
         uses: actions/github-script@v7
         env:
           INDEX_DIGEST: ${{ steps.tag.outputs.index_digest }}
