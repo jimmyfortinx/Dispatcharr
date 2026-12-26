@@ -30,6 +30,11 @@ class RedisKeys:
         return f"live:channel:{channel_id}:stopping"
 
     @staticmethod
+    def recent_input_failure(channel_id):
+        """Short-lived restart hint outside the channel teardown namespace."""
+        return f"live:recent_input_failure:{channel_id}"
+
+    @staticmethod
     def client_stop(channel_id, client_id):
         """Key requesting client stop"""
         return f"live:channel:{channel_id}:client:{client_id}:stop"

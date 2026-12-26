@@ -109,6 +109,7 @@ def _obtain_stream_with_retries(
     allow_stream_fallback=True,
     keep_alive=None,
     stalker_client_cache=None,
+    recovering=False,
 ):
     """Call generate_stream_url, retrying when the failure is connection limits.
 
@@ -141,7 +142,10 @@ def _obtain_stream_with_retries(
     attempt = 0
     should_retry = True
     start_state = (
-        StreamStartState(keep_alive=keep_alive, stalker_client_cache=stalker_client_cache)
+        StreamStartState(
+            keep_alive=keep_alive, stalker_client_cache=stalker_client_cache,
+            recovering=recovering,
+        )
         if allow_stream_fallback else None
     )
     url_kwargs = (
@@ -285,6 +289,10 @@ def _channel_setup_needed(proxy_server, channel_id):
         metadata = proxy_server.redis_client.hgetall(RedisKeys.channel_metadata(channel_id))
         if metadata:
             state = metadata.get(ChannelMetadataField.STATE)
+            # ChannelService publishes the stream id before the owner builds
+            # its buffer and writes the explicit INITIALIZING state.
+            if state is None and "temp_init" in metadata:
+                state = ChannelState.INITIALIZING
             if state in (
                 ChannelState.ACTIVE,
                 ChannelState.WAITING_FOR_CLIENTS,
@@ -341,6 +349,37 @@ def _wait_for_local_channel_ready(proxy_server, channel_id):
         gevent.sleep(_LOCAL_SETUP_WAIT_POLL_SECONDS)
     # Also covers the leader publishing resources and clearing its claim in one step.
     return _local_channel_resources_ready(proxy_server, channel_id)
+
+
+def _wait_for_remote_channel_ready(proxy_server, channel_id):
+    """CONNECTING is published after the owner creates its input buffer.
+
+    The lease can precede metadata by an entire portal login. Asking the owner
+    to start HLS during that gap loses the request and creates a ghost client.
+    """
+    redis = proxy_server.redis_client
+    owner = proxy_server.get_channel_owner(channel_id)
+    deadline = time.monotonic() + ConfigHelper.client_wait_timeout()
+    while owner and time.monotonic() < deadline:
+        pipe = redis.pipeline()
+        pipe.hmget(
+            RedisKeys.channel_metadata(channel_id),
+            ChannelMetadataField.STATE, ChannelMetadataField.OWNER,
+        )
+        pipe.get(RedisKeys.channel_owner(channel_id))
+        pipe.exists(RedisKeys.channel_stopping(channel_id))
+        (state, recorded_owner), current_owner, stopping = pipe.execute()
+        if stopping or current_owner != owner or (recorded_owner and recorded_owner != owner):
+            return False
+        if state in (
+            ChannelState.CONNECTING, ChannelState.BUFFERING,
+            ChannelState.WAITING_FOR_CLIENTS, ChannelState.ACTIVE,
+        ):
+            return recorded_owner == owner
+        if state in (ChannelState.ERROR, ChannelState.STOPPING, ChannelState.STOPPED):
+            return False
+        gevent.sleep(0.2)
+    return False
 
 
 def _drop_pre_registered_client(proxy_server, channel_id, client_id):
@@ -818,6 +857,7 @@ def _stream_ts_impl(
         resolved_output_profile = None
         resolved_output_format = None
         output_options_resolved = False
+        remote_setup = False
 
         # Start initialization if needed
         if needs_initialization:
@@ -870,6 +910,7 @@ def _stream_ts_impl(
                     )
                 elif not proxy_server.try_acquire_ownership(channel_id):
                     channel_initializing = True
+                    remote_setup = True
                     logger.info(
                         f"[{client_id}] Channel {channel_id} owned by another worker, "
                         f"skipping stream reservation and attaching as follower"
@@ -905,6 +946,10 @@ def _stream_ts_impl(
                         # ownership lease alive meanwhile.
                         keep_alive=lambda: proxy_server.extend_ownership(channel_id),
                         stalker_client_cache=stalker_client_cache,
+                        recovering=bool(
+                            proxy_server.redis_client
+                            and proxy_server.redis_client.exists(RedisKeys.recent_input_failure(channel_id))
+                        ),
                     )
 
                     if stream_url is None:
@@ -1029,7 +1074,18 @@ def _stream_ts_impl(
                     if owned_for_init:
                         proxy_server.release_ownership(channel_id, signal_stopping=False)
 
-        # Register client - can do this regardless of initialization state.
+        # A second worker can arrive before metadata or during INITIALIZING.
+        # Wait outside the init lock and before creating any local resources.
+        if remote_setup or (
+            channel_state == ChannelState.INITIALIZING
+            and channel_id not in proxy_server._channels_setting_up
+            and not proxy_server.am_i_owner(channel_id)
+        ):
+            logger.info("Waiting for channel %s setup on another worker", channel_id)
+            if not _wait_for_remote_channel_ready(proxy_server, channel_id):
+                logger.warning("Remote setup failed or timed out for channel %s", channel_id)
+                return JsonResponse({"error": "Channel setup failed or timed out"}, status=503)
+
         # Create local resources if needed. A same-worker follower must wait for
         # the leader's buffers/managers instead of initializing with a missing URL.
         if (

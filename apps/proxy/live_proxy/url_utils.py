@@ -5,6 +5,7 @@ Utilities for handling stream URLs and transformations.
 import time
 from dataclasses import dataclass, field
 
+import gevent
 import regex
 from typing import Callable, Optional, Tuple, List
 from uuid import UUID
@@ -31,6 +32,7 @@ def _resolve_live_stream_context(
     stalker_client_cache: Optional[dict] = None,
     allow_malformed_link: bool = False,
     reconnect: bool = False,
+    restart_deadline: float | None = None,
 ) -> dict:
     """Resolve a stream URL and any upstream request context needed to fetch it.
 
@@ -84,7 +86,17 @@ def _resolve_live_stream_context(
         )
         if stalker_client_cache is not None:
             stalker_client_cache[cache_key] = client
-    if reconnect:
+    if restart_deadline is not None:
+        # Bound portal I/O only. Let the normal assignment failure path release
+        # the slot and try the next provider outside the timeout.
+        limit = min(RESTART_PORTAL_LIMIT_SECONDS, restart_deadline - time.monotonic())
+        resolved_url = None
+        if limit > 0:
+            with gevent.Timeout(limit, False):
+                resolved_url = client.resolve_playback_url(portal_url, custom_properties, reconnect=True)
+        if not resolved_url:
+            raise StalkerError("Stalker restart portal budget exhausted.")
+    elif reconnect:
         resolved_url = client.resolve_playback_url(portal_url, custom_properties, reconnect=True)
     elif allow_malformed_link:
         resolved_url = client.resolve_playback_url(
@@ -329,6 +341,8 @@ def pick_channel_preview_target(channel, allowed_m3u_profiles=None):
 # How long a channel start may keep trying further streams after a URL
 # resolution failure. The startup ownership lease is 30 s.
 STREAM_FALLBACK_BUDGET_SECONDS = 15.0
+# Leave half of the restart window available to a backup portal.
+RESTART_PORTAL_LIMIT_SECONDS = STREAM_FALLBACK_BUDGET_SECONDS / 2
 
 _URL_IN_TEXT = regex.compile(r"\b[a-z][a-z0-9+.-]*://\S+", regex.IGNORECASE)
 
@@ -387,6 +401,7 @@ class StreamStartState:
     keep_alive: Optional[Callable[[], bool]] = None
     # Local to the owner starting this channel. Never serialize portal clients.
     stalker_client_cache: dict | None = field(default=None, repr=False)
+    recovering: bool = False
 
 
 def _resolve_channel_assignment(
@@ -398,6 +413,7 @@ def _resolve_channel_assignment(
     allowed_m3u_profiles,
     override_stream_profile_id,
     stalker_client_cache=None,
+    restart_deadline=None,
 ):
     """Resolve the playback URL of the stream that get_stream() assigned.
 
@@ -426,7 +442,8 @@ def _resolve_channel_assignment(
 
         # Get the appropriate user agent
         stream_context = _resolve_live_stream_context(
-            stream, stalker_client_cache=stalker_client_cache, allow_malformed_link=True
+            stream, stalker_client_cache=stalker_client_cache,
+            allow_malformed_link=restart_deadline is None, restart_deadline=restart_deadline,
         )
         stream_user_agent = stream_context.get('user_agent')
         if stream_user_agent is None:
@@ -678,6 +695,9 @@ def generate_stream_url(
                 allowed_m3u_profiles,
                 override_stream_profile_id,
                 state.stalker_client_cache,
+                restart_deadline=(
+                    state.started + STREAM_FALLBACK_BUDGET_SECONDS if state.recovering else None
+                ),
             )
             if result[0] is not None:
                 return result

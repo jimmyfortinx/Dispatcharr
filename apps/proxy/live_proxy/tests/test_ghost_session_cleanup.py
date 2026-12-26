@@ -12,6 +12,8 @@ import gevent
 from django.http import StreamingHttpResponse
 from django.test import RequestFactory, SimpleTestCase
 
+from apps.proxy.live_proxy.redis_keys import RedisKeys
+
 
 def make_proxy_server(redis_client):
     """Build a ProxyServer without running __init__ (no threads, no Redis)."""
@@ -311,6 +313,10 @@ class StreamTsEarlyOwnershipTests(SimpleTestCase):
         proxy_server.redis_client.hgetall.return_value = {}
         proxy_server.check_if_channel_exists.return_value = False
         proxy_server.try_acquire_ownership.return_value = False
+        proxy_server.get_channel_owner.return_value = "other-worker"
+        proxy_server.redis_client.pipeline.return_value.execute.return_value = (
+            ("connecting", "other-worker"), "other-worker", False,
+        )
         _configure_init_lock_mocks(proxy_server)
         proxy_server.stream_buffers = {self.channel_id: MagicMock()}
         proxy_server.client_managers = {self.channel_id: MagicMock()}
@@ -332,6 +338,78 @@ class StreamTsEarlyOwnershipTests(SimpleTestCase):
         proxy_server.try_acquire_ownership.assert_called_once_with(self.channel_id)
         mock_generate_url.assert_not_called()
         mock_channel_service.initialize_channel.assert_not_called()
+
+    def _remote_hls_request(self, states, *, initial=None, timeout=2):
+        from apps.proxy.live_proxy import views
+
+        proxy = make_proxy_server(MagicMock())
+        proxy.check_if_channel_exists = MagicMock(return_value=False)
+        proxy.try_acquire_ownership = MagicMock(return_value=False)
+        proxy.get_channel_owner = MagicMock(return_value="remote")
+        proxy.redis_client.exists.return_value = False
+        proxy.redis_client.hgetall.return_value = initial or {}
+        self.events = []
+
+        def read_metadata():
+            state, owner = next(states)
+            self.events.append(state)
+            return (state, owner), "remote", False
+
+        def attach(url, channel_id, **kwargs):
+            self.events.append("attach")
+            proxy.stream_buffers[channel_id] = MagicMock()
+            proxy.client_managers[channel_id] = MagicMock()
+            return True
+
+        proxy.redis_client.pipeline.return_value.execute.side_effect = read_metadata
+        proxy.redis_client.hmget.return_value = ("media", None, None)
+        proxy.initialize_channel = MagicMock(side_effect=attach)
+        proxy.ensure_output_format = MagicMock(return_value=True)
+        self.proxy = proxy
+        channel = MagicMock()
+        channel.get_stream_profile.return_value.is_redirect.return_value = False
+        with (
+            patch.object(views.ProxyServer, "get_instance", return_value=proxy),
+            patch.object(views, "network_access_allowed", return_value=True),
+            patch.object(views, "get_stream_object", return_value=channel),
+            patch.object(views.ChannelService, "is_channel_unavailable_for_new_clients", return_value=False),
+            patch.object(views, "_resolve_output_profile", return_value=None),
+            patch.object(views, "_resolve_output_format", return_value="hls"),
+            patch.object(views, "mint_hls_session", return_value="test-session"),
+            patch.object(views, "generate_stream_url") as resolve,
+            patch.object(views, "close_old_connections"),
+            patch(CLIENT_WAIT_TIMEOUT_TARGET, return_value=timeout),
+            patch.object(gevent, "sleep"),
+        ):
+            response = views.stream_ts(self.factory.get("/proxy/ts/stream/"), self.channel_id)
+            resolve.assert_not_called()
+            return response
+
+    def test_remote_hls_follower_waits_for_owner_buffer_before_attaching(self):
+        states = iter([(None, None), ("initializing", "remote"), ("connecting", "remote")])
+        response = self._remote_hls_request(states)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.events, [None, "initializing", "connecting", "attach"])
+        self.proxy.ensure_output_format.assert_called_once()
+
+    def test_remote_hls_follower_waits_even_if_initial_metadata_exists(self):
+        for initial in ({"state": "initializing", "owner": "remote"}, {"temp_init": "1"}):
+            with self.subTest(initial=initial):
+                response = self._remote_hls_request(
+                    iter([("initializing", "remote"), ("active", "remote")]), initial=initial,
+                )
+                self.assertEqual(response.status_code, 302)
+                self.assertEqual(self.events, ["initializing", "active", "attach"])
+                self.proxy.try_acquire_ownership.assert_not_called()
+
+    def test_remote_hls_follower_leaves_no_client_on_failure_or_timeout(self):
+        for state, owner, timeout in [("error", "remote", 2), ("active", "replacement", 2), (None, None, 0)]:
+            with self.subTest(state=state):
+                response = self._remote_hls_request(iter([(state, owner)]), timeout=timeout)
+                self.assertEqual(response.status_code, 503)
+                self.proxy.initialize_channel.assert_not_called()
+                self.proxy.ensure_output_format.assert_not_called()
+                self.assertFalse(self.proxy.client_managers)
 
     @patch("apps.proxy.live_proxy.views.close_old_connections")
     @patch("apps.proxy.live_proxy.views.create_stream_generator")
@@ -397,6 +475,7 @@ class StreamTsEarlyOwnershipTests(SimpleTestCase):
         self.assertIsInstance(response, StreamingHttpResponse)
         proxy_server.try_acquire_ownership.assert_called_once_with(self.channel_id)
         mock_generate_url.assert_called()
+        self.assertFalse(mock_generate_url.call_args.kwargs["start_state"].recovering)
         mock_channel_service.initialize_channel.assert_called_once()
         # Ownership was transferred to the channel lifecycle, not released as a failed init
         proxy_server.release_ownership.assert_not_called()
@@ -652,7 +731,9 @@ class StreamTsEarlyOwnershipTests(SimpleTestCase):
         mock_generate_url.side_effect = _generate
 
         proxy_server = MagicMock()
-        proxy_server.redis_client.exists.return_value = False
+        proxy_server.redis_client.exists.side_effect = (
+            lambda key: key == RedisKeys.recent_input_failure(self.channel_id)
+        )
         proxy_server.redis_client.hgetall.return_value = {}
         proxy_server.redis_client.get.return_value = None
         proxy_server.check_if_channel_exists.return_value = False
@@ -685,6 +766,7 @@ class StreamTsEarlyOwnershipTests(SimpleTestCase):
 
         self.assertIsInstance(response, StreamingHttpResponse)
         self.assertEqual(call_order[0], "finish_init_lock")
+        self.assertTrue(mock_generate_url.call_args.kwargs["start_state"].recovering)
         self.assertIn("generate_stream_url", call_order)
         self.assertLess(
             call_order.index("finish_init_lock"),

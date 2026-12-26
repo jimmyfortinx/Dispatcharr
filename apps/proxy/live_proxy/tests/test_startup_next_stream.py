@@ -7,6 +7,7 @@ a 503, and the channel's second stream (another provider) was never tried.
 
 from unittest.mock import patch
 
+import gevent
 from django.test import TestCase
 
 from apps.channels.models import Channel, ChannelStream, Stream
@@ -89,6 +90,49 @@ class StartupTriesNextStreamTests(TestCase):
                 self.assertNotIn("error", resolved)
                 self.assertEqual(handshake.call_count, expected)
             self.assertEqual(len(cache), 2)
+
+    def test_recent_failure_bounds_slow_portal_and_leaves_time_for_backup(self):
+        def resolve(_portal, _metadata, *, reconnect):
+            self.assertTrue(reconnect)
+            if resolve_mock.call_count == 1:
+                gevent.sleep(0.2)
+            return "http://media.example.com/live.ts"
+
+        with (
+            patch.object(Channel, "get_stream", side_effect=[
+                self._assign_in_order(), self._assign_in_order([self.streams[0].id]),
+            ]),
+            patch.object(StalkerClient, "resolve_playback_url", side_effect=resolve) as resolve_mock,
+            patch("apps.proxy.live_proxy.url_utils.RESTART_PORTAL_LIMIT_SECONDS", 0.02),
+        ):
+            state = StreamStartState(recovering=True)
+            result = generate_stream_url(str(self.channel.uuid), start_state=state)
+
+        self.assertEqual(result[-1], self.streams[1].id)
+        self.assertEqual(state.failed_stream_ids, [self.streams[0].id])
+        self.release.assert_called_once()
+
+    def test_restart_cannot_spend_another_portal_budget_after_deadline(self):
+        state = StreamStartState(recovering=True)
+        state.started -= 16
+        with (
+            patch.object(Channel, "get_stream", return_value=self._assign_in_order()),
+            patch.object(StalkerClient, "resolve_playback_url") as resolve,
+        ):
+            result = generate_stream_url(str(self.channel.uuid), start_state=state)
+        self.assertIsNone(result[0])
+        self.assertTrue(state.stop)
+        resolve.assert_not_called()
+        self.release.assert_called_once()
+
+    def test_cold_start_keeps_normal_portal_policy(self):
+        with (
+            patch.object(Channel, "get_stream", return_value=self._assign_in_order()),
+            patch.object(StalkerClient, "resolve_playback_url", return_value="http://media.example.com/live.ts") as resolve,
+        ):
+            result = generate_stream_url(str(self.channel.uuid))
+        self.assertEqual(result[-1], self.streams[0].id)
+        self.assertEqual(resolve.call_args.kwargs, {"allow_malformed": True})
 
     def test_start_moves_on_to_the_next_stream_when_the_first_fails(self):
         self._resolve({"HGTV tiger"})

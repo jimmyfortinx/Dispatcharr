@@ -15,7 +15,7 @@ from apps.proxy.live_proxy.server import ProxyServer
 from apps.proxy.live_proxy.services.channel_service import ChannelService
 from apps.proxy.live_proxy.tests.test_ghost_session_cleanup import make_proxy_server
 from apps.proxy.live_proxy.tests.test_hls_cold_start_lua import _connect
-from apps.proxy.live_proxy.views import _channel_setup_needed
+from apps.proxy.live_proxy.views import _channel_setup_needed, _wait_for_remote_channel_ready
 
 
 class StreamManagerShutdownTests(TestCase):
@@ -152,6 +152,8 @@ class FailedChannelCleanupTests(SimpleTestCase):
         self.owner = RedisKeys.channel_owner(self.channel)
         self.metadata = RedisKeys.channel_metadata(self.channel)
         self.stopping = RedisKeys.channel_stopping(self.channel)
+        self.failure = RedisKeys.recent_input_failure(self.channel)
+        self.addCleanup(self.redis.delete, self.failure)
         self.clients = RedisKeys.clients(self.channel)
         self.addCleanup(self.redis.delete, self.owner, self.metadata, self.stopping, self.clients)
         self.redis.set(self.owner, self.server.worker_id)
@@ -171,6 +173,7 @@ class FailedChannelCleanupTests(SimpleTestCase):
         self.assertEqual(gated, [True])
         self.release.assert_called_once_with(self.channel)
         self.assertFalse(self.redis.exists(self.owner, self.metadata, self.stopping, self.clients))
+        self.assertTrue(0 < self.redis.ttl(self.failure) <= 60)
         self.assertFalse(ChannelService.is_channel_unavailable_for_new_clients(self.channel))
         self.assertTrue(_channel_setup_needed(self.server, self.channel)[0])
         follower = make_proxy_server(self.redis)
@@ -201,7 +204,26 @@ class FailedChannelCleanupTests(SimpleTestCase):
                 self.assertFalse(self.server._finish_failed_channel(self.channel, self.snapshot))
                 self.assertEqual(self.redis.hget(self.metadata, "state"), state)
                 self.assertTrue(self.redis.exists(self.stopping))
+                self.assertFalse(self.redis.exists(self.failure))
         self.release.assert_not_called()
+
+    def test_remote_wait_checks_live_lease_and_stop_marker_with_metadata(self):
+        follower = make_proxy_server(self.redis)
+        follower.worker_id = "other-worker"
+        self.redis.delete(self.stopping, self.metadata)
+
+        def publish(_delay):
+            self.redis.hset(self.metadata, mapping={
+                "state": ChannelState.CONNECTING, "owner": self.server.worker_id,
+            })
+
+        with patch("apps.proxy.live_proxy.views.gevent.sleep", side_effect=publish):
+            self.assertTrue(_wait_for_remote_channel_ready(follower, self.channel))
+        self.redis.setex(self.stopping, 60, "true")
+        self.assertFalse(_wait_for_remote_channel_ready(follower, self.channel))
+        self.redis.delete(self.stopping, self.metadata)
+        with patch("apps.proxy.live_proxy.views.gevent.sleep", side_effect=lambda _: self.redis.delete(self.owner)):
+            self.assertFalse(_wait_for_remote_channel_ready(follower, self.channel))
 
     def test_new_requests_stay_blocked_through_the_last_cleanup_page(self):
         self.server._stopping_channels.add(self.channel)

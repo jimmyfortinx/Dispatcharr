@@ -43,6 +43,7 @@ if redis.call('GET', KEYS[1]) ~= ARGV[1]
     return 0
 end
 redis.call('HSET', KEYS[2], 'state', 'stopping', 'state_changed_at', ARGV[3])
+redis.call('SETEX', KEYS[4], 60, '1')
 return 1
 """
 
@@ -1349,10 +1350,11 @@ class ProxyServer:
         ):
             return False
         claimed = self.redis_client.eval(
-            _CLAIM_FAILED_CHANNEL, 3,
+            _CLAIM_FAILED_CHANNEL, 4,
             RedisKeys.channel_owner(channel_id),
             RedisKeys.channel_metadata(channel_id),
             RedisKeys.channel_stopping(channel_id),
+            RedisKeys.recent_input_failure(channel_id),
             self.worker_id, failed_at, str(time.time()),
         )
         if not claimed:
