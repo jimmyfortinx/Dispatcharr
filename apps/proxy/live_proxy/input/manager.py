@@ -14,6 +14,7 @@ from django.db import DatabaseError, connection, close_old_connections
 from django.shortcuts import get_object_or_404
 from urllib3.exceptions import ReadTimeoutError
 from apps.proxy.config import TSConfig as Config
+from apps.proxy.ts_psi import find_ts_sync
 from apps.channels.models import Channel, Stream
 from apps.m3u.models import M3UAccount
 from .stalker_recovery import StalkerRecovery
@@ -2087,14 +2088,19 @@ class StreamManager:
         after_gap = last is not None and (wall - last) >= CLUSTER_GAP_SECONDS
         armed_before = tracker.is_armed
         released_clock = False
+        # The buffer frames packets from the first byte received. A source that
+        # starts mid-packet or sends a text preamble stays off the real packet
+        # boundary, where payload bytes parse as clocks that never repeat.
+        skew = max(0, find_ts_sync(packet_data))
+        clock_data = packet_data[skew:] if skew else packet_data
         pid = tracker.locked_pid
         media_offset = None
         if pid is None:
-            media, kind, pid = sample_media_clock(packet_data)
+            media, kind, pid = sample_media_clock(clock_data)
         else:
             kind = tracker.locked_kind
             media, media_offset = last_clock_on_pid_with_offset(
-                packet_data, pid, kind
+                clock_data, pid, kind
             )
             # After a PTS jump the old PID may be gone. Relock onto whatever
             # clock this batch actually carries instead of sampling nothing
@@ -2102,7 +2108,7 @@ class StreamManager:
             if media is None and tracker.clock_loose:
                 former = pid
                 alt_media, alt_kind, alt_pid = sample_media_clock_for_relock(
-                    packet_data, former_pid=former
+                    clock_data, former_pid=former
                 )
                 if alt_media is not None:
                     if alt_pid != former or alt_kind != kind:
@@ -2133,6 +2139,8 @@ class StreamManager:
         # Hand this sample to the chunk buffer as the clock for the chunk it
         # lands in. It is already the locked clock, and already parsed.
         if self.buffer is not None:
+            if media_offset is not None:
+                media_offset += skew
             self.buffer.note_media_clock(
                 media,
                 append_len=len(packet_data),
