@@ -33,7 +33,6 @@ jobs:
   prepare:
     runs-on: ubuntu-24.04
     outputs:
-      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
       ref_name: ${{ steps.meta.outputs.ref_name }}
       repo_owner: ${{ steps.meta.outputs.repo_owner }}
       repo_name: ${{ steps.meta.outputs.repo_name }}
@@ -44,10 +43,10 @@ jobs:
       timestamp: ${{ steps.timestamp.outputs.timestamp }}
       sha_short: ${{ steps.sha.outputs.sha_short }}
       commit_sha: ${{ steps.sha.outputs.commit_sha }}
+      test_shards: ${{ steps.shards.outputs.test_shards }}
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
           ref: ${{ inputs.ref != '' && inputs.ref || github.ref }}
 
       - name: Resolve pipeline metadata
@@ -56,18 +55,12 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_REF: ${{ inputs.ref }}
           INPUT_PUBLISH: ${{ inputs.publish }}
-          GITHUB_REF_VALUE: ${{ github.ref }}
           GITHUB_REF_NAME_VALUE: ${{ github.ref_name }}
           GITHUB_HEAD_REF_VALUE: ${{ github.head_ref }}
           GITHUB_REPOSITORY_OWNER_VALUE: ${{ github.repository_owner }}
           GITHUB_REPOSITORY_VALUE: ${{ github.repository }}
         run: |
           set -euo pipefail
-
-          CHECKOUT_REF="${INPUT_REF:-}"
-          if [ -z "$CHECKOUT_REF" ]; then
-            CHECKOUT_REF="$GITHUB_REF_VALUE"
-          fi
 
           REF_NAME="${GITHUB_REF_NAME_VALUE}"
           if [ -n "${INPUT_REF:-}" ] && [[ "$INPUT_REF" == refs/heads/* ]]; then
@@ -96,7 +89,6 @@ jobs:
           REPO_NAME=$(echo "$GITHUB_REPOSITORY_VALUE" | cut -d '/' -f 2 | tr '[:upper:]' '[:lower:]')
           BASE_IMAGE="ghcr.io/dispatcharr/dispatcharr:base"
 
-          echo "checkout_ref=${CHECKOUT_REF}" >> "$GITHUB_OUTPUT"
           echo "ref_name=${REF_NAME}" >> "$GITHUB_OUTPUT"
           echo "repo_owner=${REPO_OWNER}" >> "$GITHUB_OUTPUT"
           echo "repo_name=${REPO_NAME}" >> "$GITHUB_OUTPUT"
@@ -118,21 +110,32 @@ jobs:
           echo "sha_short=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
           echo "commit_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
+      - name: List backend test shards
+        id: shards
+        run: |
+          set -euo pipefail
+          TEST_SHARDS=$(python3 scripts/ci_test_shards.py)
+          echo "test_shards=${TEST_SHARDS}" >> "$GITHUB_OUTPUT"
+
   migration-graph-check:
     needs: [prepare]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
-          ref: ${{ needs.prepare.outputs.checkout_ref }}
+          ref: ${{ needs.prepare.outputs.commit_sha }}
 
       - name: Check migration graph
         run: python3 scripts/check_migration_graph.py
 
   backend-tests:
-    needs: [prepare, migration-graph-check]
+    name: backend-tests (${{ matrix.shard }})
+    needs: [prepare]
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.prepare.outputs.test_shards) }}
     # Run in the same base image as the published app, so tests use the
     # Dispatcharr FFmpeg build, internal Postgres, and Redis.
     container:
@@ -150,16 +153,22 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
-          ref: ${{ needs.prepare.outputs.checkout_ref }}
+          ref: ${{ needs.prepare.outputs.commit_sha }}
 
       - name: Run backend tests in base image
         env:
           GITHUB_WORKSPACE: ${{ github.workspace }}
-        run: bash scripts/ci_bootstrap_backend.sh
+          TEST_SHARD: ${{ matrix.shard }}
+        # Jobs in a container default to sh, which may not support pipefail.
+        shell: bash
+        run: |
+          set -euo pipefail
+          LABELS=$(python3 scripts/ci_test_shards.py "$TEST_SHARD")
+          # Word splitting is wanted: one argument for each label.
+          bash scripts/ci_bootstrap_backend.sh $LABELS
 
   frontend-tests:
-    needs: [prepare, migration-graph-check]
+    needs: [prepare]
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -167,8 +176,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-          ref: ${{ needs.prepare.outputs.checkout_ref }}
+          ref: ${{ needs.prepare.outputs.commit_sha }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -183,18 +191,18 @@ jobs:
       - name: Run frontend tests
         run: npm test
 
-  publish-app:
-    needs: [prepare, backend-tests, frontend-tests]
+  # Built while the tests run. The image is pushed without a tag, so nothing can
+  # deploy it until publish-app tags it.
+  build-app:
+    needs: [prepare]
     if: needs.prepare.outputs.should_publish == 'true'
     runs-on: ubuntu-24.04
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
-          ref: ${{ needs.prepare.outputs.checkout_ref }}
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+          ref: ${{ needs.prepare.outputs.commit_sha }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -206,13 +214,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and publish application image
+      - name: Build and push the untagged application image
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./docker/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
+          # Every cluster node is amd64.
+          platforms: linux/amd64
+          outputs: type=image,name=ghcr.io/${{ needs.prepare.outputs.repo_owner }}/${{ needs.prepare.outputs.repo_name }},push-by-digest=true,name-canonical=true,push=true
           provenance: false
           cache-from: type=gha,scope=dispatcharr-app
           cache-to: type=gha,mode=max,scope=dispatcharr-app
@@ -221,8 +231,6 @@ jobs:
             BRANCH=${{ needs.prepare.outputs.ref_name }}
             REPO_URL=https://github.com/${{ github.repository }}
             TIMESTAMP=${{ needs.prepare.outputs.timestamp }}
-          tags: |
-            ghcr.io/${{ needs.prepare.outputs.repo_owner }}/${{ needs.prepare.outputs.repo_name }}:dev
           labels: |
             org.opencontainers.image.title=${{ needs.prepare.outputs.repo_name }}
             org.opencontainers.image.description=Dispatcharr fork development image.
@@ -230,8 +238,32 @@ jobs:
             org.opencontainers.image.revision=${{ needs.prepare.outputs.commit_sha }}
             org.opencontainers.image.version=${{ needs.prepare.outputs.version }}-${{ needs.prepare.outputs.timestamp }}
 
-      - name: Keep only the current multi-platform image
+  publish-app:
+    needs: [prepare, migration-graph-check, backend-tests, frontend-tests, build-app]
+    runs-on: ubuntu-24.04
+    env:
+      IMAGE: ghcr.io/${{ needs.prepare.outputs.repo_owner }}/${{ needs.prepare.outputs.repo_name }}
+      IMAGE_DIGEST: ${{ needs.build-app.outputs.digest }}
+    steps:
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag the tested image as dev
+        id: tag
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create --tag "${IMAGE}:dev" "${IMAGE}@${IMAGE_DIGEST}"
+          INDEX_DIGEST=$(docker buildx imagetools inspect "${IMAGE}:dev" --format '{{.Manifest.Digest}}')
+          echo "index_digest=${INDEX_DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Delete older images
         uses: actions/github-script@v7
+        env:
+          INDEX_DIGEST: ${{ steps.tag.outputs.index_digest }}
         with:
           script: |
             const versions = await github.paginate(
@@ -244,11 +276,19 @@ jobs:
               },
             );
 
-            // A two-platform image without provenance contains one index and
-            // two platform manifests. Keep that complete three-version group.
-            const staleVersions = versions
-              .sort((left, right) => new Date(right.created_at) - new Date(left.created_at))
-              .slice(3);
+            // A container version is named after its digest. Keep the dev tag's
+            // index and its image, and anything pushed after that image.
+            const { IMAGE_DIGEST, INDEX_DIGEST } = process.env;
+            const current = versions.find((version) => version.name === IMAGE_DIGEST);
+            if (!current) {
+              core.warning(`Package version ${IMAGE_DIGEST} not found; nothing deleted.`);
+              return;
+            }
+            const staleVersions = versions.filter(
+              (version) =>
+                ![IMAGE_DIGEST, INDEX_DIGEST].includes(version.name) &&
+                new Date(version.created_at) < new Date(current.created_at),
+            );
 
             // Cleanup is best effort: the image is already published, and a
             // version left behind is deleted on the next run.
