@@ -325,6 +325,11 @@ class HLSOutputManager:
                                 segmenter,
                                 reason=f"buffer index {chunk_index}",
                                 reconnect=restarted and not switched,
+                                # Only an adjacent input source change is comparable.
+                                # Profile restarts and skipped chunks also mark cuts.
+                                provider_switch=(
+                                    switched and chunk_index == prev_index + 1 and self.fmt == "hls"
+                                ),
                             )
                         if join_target is not None:
                             chunk = self.ts_buffer.prepare_first_join_chunk(
@@ -369,17 +374,17 @@ class HLSOutputManager:
         if tail is not None:
             self._store_segment(tail, remember=False)
 
-    def _cut_for_discontinuity(self, segmenter, reason="", reconnect=False):
+    def _cut_for_discontinuity(self, segmenter, reason="", reconnect=False, provider_switch=False):
         """Hard-cut the open segment; the next started segment is tagged."""
         self._flush_reconnect_tail(force=True)
         tail = segmenter.flag_discontinuity()
         if tail is not None and not (reconnect and tail.video_pid is not None and tail.last_group):
             self._store_segment(tail)
             tail = None
-        self._replay.boundary(reconnect, tail)
+        self._replay.boundary(reconnect, tail, provider_switch=provider_switch)
         logger.info(
             f"[HLS:{self.channel_id}] Discontinuity cut (reconnect={reconnect})"
-            f"{f' ({reason})' if reason else ''}; next segment will be marked"
+            f"{f' ({reason})' if reason else ''}; provider_switch={provider_switch}; next segment will be marked"
         )
 
     def _prune_playlist_window(self):

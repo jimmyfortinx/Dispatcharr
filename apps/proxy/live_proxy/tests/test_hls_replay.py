@@ -224,16 +224,45 @@ class ReplayTests(SimpleTestCase):
         self.guard.boundary(reconnect=True)
         self.assertFalse(self.guard.drop_group(group(20, A), VIDEO_PID, 1))
 
-    def test_manager_publishes_single_tag_no_repeated_video_and_contiguous_sequence(
-        self,
-    ):
+    def test_provider_switch_rejects_ambiguous_changed_or_old_groups(self):
+        for history, new in [
+            (group(0, A) + group(1, A), group(10, A)),
+            (group(0, A), group(10, [1, 2, 3, 99])),
+            (group(0, A), group(10, A)[:-188]),
+            (group(0, A), group(10, A, spacing=0.3)),
+            (group(0, A) + group(60, B), group(10, A)),
+        ]:
+            guard = HLSReplayGuard("test")
+            guard.published(Segment(history, 4, video_pid=VIDEO_PID))
+            guard.boundary(False, provider_switch=True)
+            self.assertFalse(guard.drop_group(new, VIDEO_PID, 1))
+            self.assertFalse(guard.drop_group(group(11, A), VIDEO_PID, 1))
+
+    def test_switch_requires_a_consistent_clock_offset_and_isolates_future_reconnects(self):
+        for second_start in (1, 2):
+            guard = HLSReplayGuard("test")
+            guard.published(Segment(group(100, A) + group(101, B), 2, video_pid=VIDEO_PID))
+            guard.boundary(False, provider_switch=True)
+            self.assertTrue(guard.drop_group(group(0, A), VIDEO_PID, 1))
+            self.assertEqual(guard.drop_group(group(second_start, B), VIDEO_PID, 1), second_start == 1)
+            guard.published(Segment(group(3, C), 1, discontinuity=True, video_pid=VIDEO_PID))
+            guard.boundary(True)
+            self.assertFalse(guard.drop_group(group(4, A), VIDEO_PID, 1))
+
+    def test_manager_publishes_single_tag_no_repeated_video_and_contiguous_sequence(self):
+        for switched, restarted in ((False, True), (True, False), (True, True)):
+            with self.subTest(switched=switched, restarted=restarted):
+                self._assert_manager_join(switched, restarted)
+
+    def _assert_manager_join(self, switched, restarted):
         buf = MagicMock()
         buf.index = 2
         buf.resolve_join_position.return_value = (0, None)
-        buf.discontinuities_in_range.return_value = []
-        buf.reconnects_in_range.return_value = [2]
+        buf.discontinuities_in_range.return_value = [2] if switched else []
+        buf.reconnects_in_range.return_value = [2] if restarted else []
         manager = HLSOutputManager.__new__(HLSOutputManager)
         manager.channel_id = "test"
+        manager.fmt = "hls"
         manager.ts_buffer = buf
         manager.running = True
         manager.segment_duration = 4

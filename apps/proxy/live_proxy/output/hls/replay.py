@@ -1,4 +1,4 @@
-"""Remove confirmed repeats at keyframe boundaries on a same-source reconnect."""
+"""Remove confirmed repeats at keyframe boundaries on reconnect or failover."""
 
 import time
 from collections import deque
@@ -18,12 +18,18 @@ class HLSReplayGuard:
     MAX_TRIM_SECONDS = 8.0
     MIN_CATCHUP_RATE = 2.0
     TAIL_WAIT_SECONDS = 2.0
+    # A different feed can be offset by seconds. Avoid matching older clips
+    # (e.g. repeated ads) and require one clock offset across all groups.
+    SWITCH_HISTORY_SECONDS = 15.0
+    SWITCH_DRIFT_SECONDS = 0.05
 
     def __init__(self, channel_id):
         self.channel_id = channel_id
         self._history = deque(maxlen=4096)
         self._confirmed_join = False
         self._previous = ()
+        self._provider_switch = False
+        self._switch_offset = None
         self._next = None
         self._started = 0.0
         self._trimmed = 0.0
@@ -44,7 +50,9 @@ class HLSReplayGuard:
                 )
             )
 
-    def boundary(self, reconnect, tail=None):
+    def boundary(self, reconnect, tail=None, *, provider_switch=False):
+        self._provider_switch = provider_switch
+        self._switch_offset = None
         self._tail = tail
         self._tail_start = None
         if tail is not None:
@@ -53,8 +61,8 @@ class HLSReplayGuard:
             group = VideoReplayProbe.video_samples(memoryview(tail.data)[offset:], tail.video_pid)
             if 3 <= len(group) <= len(self._history):
                 self._tail_start = len(self._history) - len(group)
-        # No comparison across provider changes, ownership changes or skips.
-        self._previous = tuple(self._history) if reconnect else ()
+        # Ownership changes and skips must never authorize trimming.
+        self._previous = tuple(self._history) if reconnect or provider_switch else ()
         self._history.clear()
         self._confirmed_join = False
         self._next = None
@@ -109,6 +117,7 @@ class HLSReplayGuard:
         """Reject only a complete group ending immediately before a new keyframe."""
         if not self._previous:
             return False
+        transition = "provider switch" if self._provider_switch else "reconnect"
         elapsed = time.monotonic() - self._started
         if (
             not 0 < duration <= VideoReplayProbe.HISTORY_SECONDS
@@ -119,8 +128,8 @@ class HLSReplayGuard:
             )
         ):
             logger.info(
-                "[HLS:%s] Reconnect replay check stopped (timing limit, %.3fs trimmed in %.3fs)",
-                self.channel_id,
+                "[HLS:%s] Replay check after %s stopped (timing limit, %.3fs trimmed in %.3fs)",
+                self.channel_id, transition,
                 self._trimmed,
                 elapsed,
             )
@@ -129,24 +138,29 @@ class HLSReplayGuard:
         samples = VideoReplayProbe.video_samples(data, pid)
         start = self._match(samples)
         if start is None:
-            if not self._replace_partial_group(samples, elapsed):
+            if self._provider_switch or not self._replace_partial_group(samples, elapsed):
                 logger.info(
-                    "[HLS:%s] Keeping video after reconnect (no conclusive match, %d samples)",
-                    self.channel_id,
+                    "[HLS:%s] Keeping video after %s (no conclusive match, %d samples)",
+                    self.channel_id, transition,
                     len(samples),
                 )
             # Never resume trimming later in a programme after new material.
             self._previous = ()
             return False
         self._next = start + len(samples)
+        offset = samples[0][1] - self._previous[start][1]
+        if self._provider_switch and self._switch_offset is None:
+            self._switch_offset = offset
         if self._next == len(self._previous):
-            self._carry_history(self._next, samples[0][1] - self._previous[start][1])
+            if not self._provider_switch:
+                self._carry_history(self._next, offset)
             self._previous = ()
         self._trimmed += duration
         logger.info(
-            "[HLS:%s] Dropped %.3fs of matched video after reconnect (%d samples)",
+            "[HLS:%s] Dropped %.3fs of matched video after %s (%d samples)",
             self.channel_id,
             duration,
+            transition,
             len(samples),
         )
         return True
@@ -178,14 +192,14 @@ class HLSReplayGuard:
         # inside the matched group is still disqualifying.
         last = next(item for item in reversed(previous) if item is not None)
         age = pcr_gap_seconds(last[1], old_start)
-        if not 0 < age <= VideoReplayProbe.HISTORY_SECONDS:
+        max_age = self.SWITCH_HISTORY_SECONDS if self._provider_switch else VideoReplayProbe.HISTORY_SECONDS
+        if not 0 < age <= max_age:
             return None
+        offset = self._switch_offset if self._switch_offset is not None else samples[0][1] - old_start
+        tolerance = self.SWITCH_DRIFT_SECONDS if self._provider_switch else 0.5
         for old, new in zip(previous[found : found + len(samples)], samples):
             if old is None or old[0] != new[0]:
                 return None
-            drift = pcr_gap_seconds(old[1], old_start) - pcr_gap_seconds(
-                new[1], samples[0][1]
-            )
-            if abs(drift) > 0.5:
+            if abs(pcr_gap_seconds(new[1], old[1] + offset)) > tolerance:
                 return None
         return found

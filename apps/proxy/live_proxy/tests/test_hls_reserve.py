@@ -194,6 +194,87 @@ class ViewerReserveTests(SimpleTestCase):
         self.clock.time.return_value += 13
         self.assertIsNone(self.serve())
 
+    def advance(self, seconds):
+        self.clock.time.return_value += seconds
+        self.redis.hset(RedisKeys.client_metadata(self.channel, "one"), "last_active", self.clock.time())
+
+    def test_live_viewer_keeps_only_served_credit_during_a_publication_burst(self):
+        # Replay the observed lag progression: 2, 7, 6, 4, 3 segments.
+        self.assertEqual(self.serve(1, 2, 3, 4, 5, 6, 7, 8), 28)
+        self.advance(12)
+        self.publish(16)
+        self.assertEqual(self.serve(9), 19.5)
+        details = self.diagnostics("catchup")
+        self.assertEqual(details["lag_s"], 24.5)
+        self.assertEqual(details["near_age_s"], 12)
+        self.advance(4)
+        self.assertEqual(self.serve(10), 19)
+        self.advance(5)
+        self.assertEqual(self.serve(11, 12), 21)
+        self.advance(5)
+        self.assertEqual(self.serve(13), 19)
+        self.advance(2)
+        self.assertEqual(self.serve(13), 17)
+        self.assertEqual(self.diagnostics("catchup")["near_age_s"], 28)
+        self.assertEqual(self.serve(14), 21)
+        self.diagnostics("ok")
+
+    def test_catchup_needs_fresh_new_segments_and_expires_even_with_playlist_activity(self):
+        self.serve(1, 2, 3, 4, 5, 6, 7, 8)
+        self.publish(16)
+        self.serve(9)
+        self.advance(13)
+        self.assertIsNone(self.serve(9))
+        self.diagnostics("stale_segment")
+        for seq in range(10, 21):
+            self.advance(3)
+            self.publish(seq + 4)
+            self.serve(seq)
+        self.assertIsNone(self.serve())
+        self.diagnostics("behind_live")
+
+    def test_catchup_requires_a_recent_near_live_run_and_bounded_media_lag(self):
+        self.serve(6, 7, 8)
+        self.publish(19)
+        self.assertIsNone(self.serve(9))  # 35 seconds behind
+        self.assertIsNone(self.serve(11, 12, 13))  # gap
+        self.serve(14, 15, 16, 17)
+        self.publish(25)
+        self.assertIsNone(self.serve(13, 14, 15, 16, 17, 18, 19, 20))  # rewind
+        self.assertIsNone(self.serve(21, 22))
+        self.assertIsNotNone(self.serve(23))
+
+    def test_catchup_does_not_override_another_viewer_or_the_switch_margin(self):
+        self.serve(6, 7, 8)
+        self.advance(5)
+        self.publish(16)
+        self.assertEqual(self.serve(9), 9)
+        sm = manager()
+        sm.channel_id = self.channel
+        sm.buffer.redis_client = self.redis
+        sm._on_packets_received(burst(0))
+        sm._record_connection_failure()
+        self.assertEqual(sm._stalker_recovery.retry_limit, 3)
+        self.serve(10)
+        sm._update_hls_reserve()
+        self.assertEqual(sm._stalker_recovery.retry_limit, 4)
+        self.viewer("two")
+        self.assertIsNone(self.serve(7, 8, 9, name="two"))
+        sm._update_hls_reserve()
+        self.assertEqual(sm._stalker_recovery.retry_limit, 3)
+
+    def test_invalid_duration_between_request_and_live_invalidates_catchup(self):
+        self.serve(6, 7, 8)
+        self.publish(16)
+        state = json.loads(self.redis.get(self.playlist))
+        state["window"][-2]["dur"] = 0
+        self.redis.set(self.playlist, json.dumps(state))
+        self.assertIsNone(self.serve(9))
+        self.assertEqual(self.diagnostics("short_run")["restart"], "invalid_playlist")
+        self.publish(16)
+        self.assertIsNone(self.serve(10, 11, 12))
+        self.diagnostics("behind_live")
+
     def test_remint_and_late_response_do_not_restore_old_estimate(self):
         self.assertEqual(self.serve(6, 7, 8, 8), 10.5)
         with patch.object(session.ConfigHelper, "get", return_value=60):
@@ -202,6 +283,7 @@ class ViewerReserveTests(SimpleTestCase):
         self.assertIsNone(self.serve(9, 10))
         key = RedisKeys.client_metadata(self.channel, "one")
         self.assertFalse(any(self.redis.hmget(key, *reserve._DIAGNOSTIC_FIELDS)))
+        self.assertFalse(any(self.redis.hmget(key, "hls_near_at", "hls_lag_s", "hls_new_at")))
         self.redis.delete(key)
         self.assertIsNone(self.serve(9, 10))
         self.assertFalse(self.redis.exists(key))
