@@ -436,6 +436,58 @@ class StalkerPhase5PreviewTests(TestCase):
             self.assertEqual(client.resolve_playback_url(portal, {"cmd": "live"}, reconnect=True), "link")
         self.assertFalse(completed)
 
+    def test_repeated_watchdog_timeouts_only_pause_the_optional_check(self):
+        portal = "http://portal.example.com/portal.php"
+        client = StalkerClient(server_url=portal, mac="")
+        with (
+            patch("apps.m3u.stalker.time") as clock,
+            patch("apps.m3u.stalker.RECONNECT_WATCHDOG_SECONDS", 0.01),
+            patch.object(client, "prepare_authenticated_session") as auth,
+            patch.object(client, "watchdog_update", side_effect=lambda *a, **kw: gevent.sleep(1)) as check,
+            patch.object(client, "create_link", return_value="link") as link,
+        ):
+            for now in (0, 30, 31, 149):
+                clock.monotonic.return_value = now
+                self.assertEqual(client.resolve_playback_url(portal, {"cmd": "live"}, reconnect=True), "link")
+            self.assertEqual(check.call_count, 2)
+            self.assertEqual(auth.call_count, 4)
+            self.assertEqual(link.call_count, 4)
+
+            # A successful probe clears the streak. One new failure must
+            # not prevent the next attempt from running the check.
+            clock.monotonic.return_value = 150
+            check.side_effect = [{}, StalkerError("timed out"), {}]
+            for _ in range(3):
+                client.prepare_playback_session(portal, reconnect=True)
+            self.assertEqual(check.call_count, 5)
+
+    def test_watchdog_pause_is_local_to_the_client_portal_and_reconnects(self):
+        portal = "http://portal.example.com/portal.php"
+        other = "http://backup.example.com/portal.php"
+        client = StalkerClient(server_url=portal, mac="")
+        with (
+            patch.object(StalkerClient, "prepare_authenticated_session"),
+            patch.object(StalkerClient, "watchdog_update", side_effect=StalkerError("timed out")) as check,
+        ):
+            for _ in range(3):
+                client.prepare_playback_session(portal, reconnect=True)
+            self.assertEqual(check.call_count, 2)
+            StalkerClient(server_url=portal, mac="").prepare_playback_session(portal, reconnect=True)
+            client.prepare_playback_session(portal)
+            client.prepare_playback_session(other, reconnect=True)
+            self.assertEqual(check.call_count, 5)
+
+    def test_watchdog_auth_failure_still_refreshes_the_session(self):
+        portal = "http://portal.example.com/portal.php"
+        client = StalkerClient(server_url=portal, mac="")
+        with (
+            patch.object(client, "prepare_authenticated_session") as auth,
+            patch.object(client, "watchdog_update", side_effect=StalkerRecoverableError("401 get_events")),
+            patch.object(client, "create_link", return_value="link"),
+        ):
+            self.assertEqual(client.resolve_playback_url(portal, {"cmd": "live"}, reconnect=True), "link")
+            self.assertEqual(auth.call_count, 2)
+
     def test_reconnect_bounds_watchdog_once_even_when_link_needs_new_auth(self):
         portal = "http://portal.example.com/portal.php"
         client = StalkerClient(server_url=portal, mac="00:1A:79:00:00:40")

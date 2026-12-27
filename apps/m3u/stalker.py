@@ -41,6 +41,8 @@ DEFAULT_USER_AGENT = (
 
 
 RECONNECT_WATCHDOG_SECONDS = 1.0
+WATCHDOG_FAILURE_LIMIT = 2
+WATCHDOG_COOLDOWN_SECONDS = 120.0
 RECONNECT_LINK_ATTEMPT_SECONDS = 2.0
 RECONNECT_AUTH_ATTEMPT_SECONDS = 2.5
 
@@ -191,6 +193,9 @@ class StalkerClient:
         self.timezone = self.custom_properties.get("timezone") or DEFAULT_TIMEZONE
         self.last_auth_mode = None
         self._prepared_portal_url = None
+        self._watchdog_portal = None
+        self._watchdog_failures = 0
+        self._watchdog_retry_at = 0.0
 
         self.session = requests.Session()
         adapter = requests.adapters.HTTPAdapter(
@@ -993,29 +998,48 @@ class StalkerClient:
             self._prepared_portal_url = None
         if reconnect:
             self.prepare_authenticated_session(portal_url, reconnect=True)
-        else:
-            self.prepare_authenticated_session(portal_url)
+            self._reconnect_watchdog(portal_url)
+            return
+
+        self.prepare_authenticated_session(portal_url)
         try:
-            if reconnect:
-                # The normal adapter retries reads. Keep the optional check
-                # off that adapter without changing retries for create_link.
-                limit = RECONNECT_WATCHDOG_SECONDS
-                with requests.Session() as session, gevent.Timeout(limit, False):
-                    session.trust_env = self.session.trust_env
-                    session.cookies = self.session.cookies
-                    self.watchdog_update(portal_url, session=session, timeout=limit)
-                    return
-                logger.info("Stalker reconnect watchdog timed out after %.2fs", limit)
-            else:
-                self.watchdog_update(portal_url)
+            self.watchdog_update(portal_url)
         except StalkerError as exc:
             if not self._should_ignore_watchdog_error(exc):
                 raise
-            logger.info(
-                "Skipping non-critical Stalker watchdog update for %s: %s",
-                portal_url,
-                exc,
-            )
+            logger.info("Skipping non-critical Stalker watchdog update")
+
+    def _reconnect_watchdog(self, portal_url):
+        """Pause only the optional get_events call for a repeatedly failing portal."""
+        if self._watchdog_portal != portal_url:
+            self._watchdog_portal = portal_url
+            self._watchdog_failures = 0
+            self._watchdog_retry_at = 0.0
+        if time.monotonic() < self._watchdog_retry_at:
+            logger.info("Skipping Stalker reconnect watchdog during cooldown")
+            return
+
+        # The normal adapter retries reads. Use a fresh socket for this probe.
+        limit = RECONNECT_WATCHDOG_SECONDS
+        try:
+            with requests.Session() as session, gevent.Timeout(limit, False):
+                session.trust_env = self.session.trust_env
+                session.cookies = self.session.cookies
+                self.watchdog_update(portal_url, session=session, timeout=limit)
+                self._watchdog_failures = 0
+                self._watchdog_retry_at = 0.0
+                return
+            logger.info("Stalker reconnect watchdog timed out after %.2fs", limit)
+        except StalkerError as exc:
+            # An auth rejection can also contain get_events in the request URL.
+            if isinstance(exc, StalkerRecoverableError) or not self._should_ignore_watchdog_error(exc):
+                raise
+            logger.info("Skipping non-critical Stalker reconnect watchdog update")
+
+        self._watchdog_failures += 1
+        if self._watchdog_failures >= WATCHDOG_FAILURE_LIMIT:
+            self._watchdog_retry_at = time.monotonic() + WATCHDOG_COOLDOWN_SECONDS
+            logger.info("Pausing Stalker reconnect watchdog for %.0fs", WATCHDOG_COOLDOWN_SECONDS)
 
     def prepare_vod_playback_session(self, portal_url, force=False):
         if force:

@@ -3,14 +3,20 @@ HTTP Stream Reader - Thread-based HTTP stream reader that writes to a pipe.
 This allows us to use the same fetch_chunk() path for both transcode and HTTP streams.
 """
 
-import threading
 import os
+import threading
+from contextlib import suppress
+
 import requests
 from requests.adapters import HTTPAdapter
 from core.utils import ACCEPT_MPEGTS
 from ..utils import get_logger
 
 logger = get_logger()
+
+# Give an interrupted reader a chance to exit without delaying recovery
+# on a request that is still waiting for headers.
+STOP_GRACE_SECONDS = 0.05
 
 
 class HTTPStreamReader:
@@ -53,6 +59,8 @@ class HTTPStreamReader:
     def _read_stream(self):
         """Thread worker that reads HTTP stream and writes to pipe"""
         try:
+            if not self.running:
+                return
             headers = {"Accept": ACCEPT_MPEGTS, **self.headers}
             if self.user_agent:
                 headers['User-Agent'] = self.user_agent
@@ -75,6 +83,8 @@ class HTTPStreamReader:
                 timeout=(5, 30)  # 5s connect, 30s read
             )
 
+            if not self.running:
+                return
             if self.response.status_code != 200:
                 self.last_status_code = self.response.status_code
                 logger.error(f"HTTP {self.response.status_code} from {self.url}")
@@ -108,7 +118,8 @@ class HTTPStreamReader:
                                 write_error = True
                                 break
                         except OSError as e:
-                            logger.error(f"Pipe write error: {e}")
+                            if self.running:
+                                logger.error(f"Pipe write error: {e}")
                             write_error = True
                             break
                     if write_error:
@@ -121,46 +132,35 @@ class HTTPStreamReader:
             logger.info("HTTP stream ended")
 
         except requests.exceptions.RequestException as e:
-            logger.error(f"HTTP reader request error: {e}")
+            if self.running:
+                logger.error(f"HTTP reader request error: {e}")
         except Exception as e:
             logger.error(f"HTTP reader unexpected error: {e}", exc_info=True)
         finally:
             self.running = False
-            # Close write end of pipe to signal EOF
-            try:
-                if self.pipe_write is not None:
+            # Only the writer closes this fd. A delayed worker must never
+            # write to or close an fd reused by the next connection.
+            if self.pipe_write is not None:
+                with suppress(OSError):
                     os.close(self.pipe_write)
-                    self.pipe_write = None
-            except:
-                pass
+                self.pipe_write = None
+            if self.response is not None:
+                with suppress(Exception):
+                    self.response.close()
+            if self.session is not None:
+                with suppress(Exception):
+                    self.session.close()
 
     def stop(self):
         """Stop the HTTP stream reader"""
         logger.info("Stopping HTTP stream reader")
         self.running = False
 
-        # Close response
-        if self.response:
-            try:
-                self.response.close()
-            except:
-                pass
-
-        # Close session
-        if self.session:
-            try:
-                self.session.close()
-            except:
-                pass
-
-        # Close write end of pipe
-        if self.pipe_write is not None:
-            try:
-                os.close(self.pipe_write)
-                self.pipe_write = None
-            except:
-                pass
-
-        # Wait for thread
-        if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=2.0)
+        # Response.close() can wait on the buffered read lock. Interrupt the
+        # socket read via urllib3 and let the reader close its own resources,
+        # even if the response arrives after stop() returns.
+        if self.response is not None:
+            with suppress(AttributeError, OSError, RuntimeError, ValueError):
+                self.response.raw.shutdown()
+        if self.thread and self.thread is not threading.current_thread() and self.thread.is_alive():
+            self.thread.join(timeout=STOP_GRACE_SECONDS)
